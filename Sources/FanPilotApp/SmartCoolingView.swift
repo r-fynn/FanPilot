@@ -17,6 +17,8 @@ struct SmartCoolingView: View {
             noiseLimit(policy.maxAutoPercent)
             batteryToggle(policy.battery)
             powerToggle(policy.feedforward)
+            powerFloorGroup(policy.powerFloor)
+            holdGroup(policy.hold)
             SecondsSlider(title: "Speed up over", value: policy.boost.rampUpSeconds, range: 1...120,
                           help: "How long the fans take to speed up. Applies to every mode.") { v in model.updateBoost { $0.rampUpSeconds = v } }
             SecondsSlider(title: "Slow down over", value: policy.boost.rampDownSeconds, range: 1...120,
@@ -73,6 +75,41 @@ struct SmartCoolingView: View {
     private func powerToggle(_ ff: FeedforwardSettings) -> some View {
         Toggle("React to power draw", isOn: Binding(get: { ff.enabled }, set: { v in model.updateFeedforward { $0.enabled = v } }))
             .help("Speeds the fans up when the chip\u{2019}s power jumps, before it heats up.")
+    }
+
+    private func powerFloorGroup(_ pf: PowerFloorSettings) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Cool by power", isOn: Binding(get: { pf.enabled }, set: { v in model.updatePowerFloor { $0.enabled = v } }))
+                .help("Sets a fan speed from the chip\u{2019}s power, which the temperature sensors only show later. Never lowers what the curve or Target asks for.")
+            if pf.enabled {
+                row("Start at") {
+                    Stepper(value: Binding(get: { pf.startW }, set: { v in model.updatePowerFloor { $0.startW = v; $0.fullW = max($0.fullW, v + 1) } }),
+                            in: 1...60, step: 1) {
+                        Text("\(Int(pf.startW)) W").monospacedDigit()
+                    }
+                }
+                .help("At this SoC power the fans get 0 % from this rule.")
+                row("Full speed at") {
+                    Stepper(value: Binding(get: { pf.fullW }, set: { v in model.updatePowerFloor { $0.fullW = v } }),
+                            in: (pf.startW + 1)...80, step: 1) {
+                        Text("\(Int(pf.fullW)) W").monospacedDigit()
+                    }
+                }
+                .help("At and above this SoC power this rule asks for its maximum.")
+                SecondsSlider(title: "Keep for", value: pf.holdSeconds, range: 0...1800,
+                              help: "How long the speed stays after the load ends, while the chip is still hot.") { v in model.updatePowerFloor { $0.holdSeconds = v } }
+            }
+        }
+    }
+
+    private func holdGroup(_ hold: HoldSettings) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Keep fans running on power adapter", isOn: Binding(get: { hold.onAdapter }, set: { v in model.updateHold { $0.onAdapter = v } }))
+                .help("Instead of handing the fans back to macOS (which may stop them) when nothing asks for cooling, keep them at this speed.")
+            if hold.onAdapter {
+                percentRow("Floor", value: hold.floorPercent) { v in model.updateHold { $0.floorPercent = v } }
+            }
+        }
     }
 
     // MARK: Advanced

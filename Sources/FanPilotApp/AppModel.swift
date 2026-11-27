@@ -75,6 +75,16 @@ final class AppModel: ObservableObject {
     @Published var targetUnreachable = false
     /// Since when (uptime) the Target fans have been at the ceiling while still too hot.
     var targetPinnedSince: TimeInterval?
+    /// Demand-mode fans have been at maximum for 180 s and the chip is still above its goal (banner).
+    @Published var fansSaturated = false
+    var saturationTimer = SaturationTimer()
+    /// One line per fan problem the helper reports (fault, pending release, FBAD); empty when none.
+    @Published var fanProblems: [String] = []
+    /// The helper holds a fan at maximum because its controller vanished while warm.
+    @Published var guardHeld = false
+    /// Last seen SMC mode byte per fan, to notice macOS leaving its idle stop (mode 3).
+    var fanFaultNotified = false
+    var previousFanModes: [Int: Int] = [:]
     /// Latest SoC power (refreshed at most every 0.8 s from the control tick); nil until a real sample exists.
     @Published var socPower: SoCPowerSample?
     @Published var diagnostics: DiagnosticsReport?

@@ -42,6 +42,13 @@ extension AppModel {
         return "Safety limit: \(who)\(temp) (limit \(unit.format(celsius: limit))). Full speed until below \(unit.format(celsius: limit - Self.failsafeClearMarginC))."
     }
 
+    /// "Fans are at maximum and the chip is at 91 \u{00B0}C (goal 80 \u{00B0}C). Only less load will cool it."
+    var saturationBannerText: String {
+        let unit = temperatureUnit
+        let now = temps.hotSetMax.map { unit.format(celsius: $0) } ?? "above its goal"
+        return "Fans are at maximum and the chip is at \(now) (goal \(unit.format(celsius: settings.policy.targetTempC))). Only less load will cool it."
+    }
+
     /// Same value as `FailsafeMonitor.clearMarginC` in the helper.
     static let failsafeClearMarginC = 7.0
 
@@ -192,5 +199,44 @@ struct FanStatusLine: View {
                 .lineLimit(1).truncationMode(.tail)
                 .help("What the fans are doing and what decided it")
         }
+    }
+}
+
+// MARK: - Fan problems and saturation (pure decision logic behind the banners)
+
+extension AppModel {
+    /// One sentence per fan the helper reports as faulty, in fan order. Empty when all is well.
+    static func fanProblemTexts(_ fans: [FanStatus]) -> [String] {
+        var texts: [String] = []
+        for fan in fans.sorted(by: { $0.index < $1.index }) {
+            let n = fan.index + 1
+            if let fault = fan.fault, !fault.isEmpty {
+                texts.append("Fan \(n): \(fault). The helper holds a safe speed and keeps retrying.")
+            }
+            if fan.releasePending == true {
+                texts.append("Fan \(n): return to system control is pending (the helper holds a safety speed).")
+            }
+            if fan.fbad == true {
+                texts.append("Fan \(n): the SMC reports a fan fault (FBAD); it clears on reboot.")
+            }
+        }
+        return texts
+    }
+
+    /// The helper's refusal to take over a fan that macOS stopped at idle. Not an error: FanPilot waits.
+    static func isIdleStopRefusal(code: WireErrorCode, message: String) -> Bool {
+        code == .modeRejected && message.contains("stopped this fan at idle")
+    }
+}
+
+/// True once `saturated` has held without a break for `holdSeconds`.
+struct SaturationTimer {
+    static let holdSeconds: TimeInterval = 180
+    private(set) var since: TimeInterval?
+
+    mutating func update(saturated: Bool, now: TimeInterval) -> Bool {
+        guard saturated else { since = nil; return false }
+        if since == nil { since = now }
+        return now - since! >= Self.holdSeconds
     }
 }

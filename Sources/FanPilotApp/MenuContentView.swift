@@ -446,9 +446,21 @@ struct StatusBanner: View {
                 } else {
                     banner(symbol: "flame.fill", tint: .red, text: model.safetyLimitBannerText, action: nil)
                 }
-            } else if let info = helperBanner {
+            }
+            ForEach(model.fanProblems, id: \.self) { text in
+                banner(symbol: "exclamationmark.octagon.fill", tint: .red, text: text, action: nil)
+            }
+            if model.guardHeld {
+                banner(symbol: "shield.lefthalf.filled", tint: .orange,
+                       text: "The helper is holding the fans at maximum because their controller went away while the Mac was warm. It releases them once cool.",
+                       action: ("Release", { model.client.releaseAll() }))
+            }
+            if !model.helper.failsafe.active, let info = helperBanner {
                 banner(symbol: info.symbol, tint: info.tint, text: info.text,
                        action: info.action.map { title in (title, { info.run() }) })
+            }
+            if model.fansSaturated {
+                banner(symbol: "thermometer.high", tint: .orange, text: model.saturationBannerText, action: nil)
             }
             if let problem = model.sensorProblem, !model.hasSnapshot || model.snapshot.readings.isEmpty {
                 banner(symbol: "exclamationmark.triangle.fill", tint: .orange, text: problem, action: nil)
@@ -459,7 +471,8 @@ struct StatusBanner: View {
     }
 
     private var bannerVisible: Bool {
-        model.notice != nil || model.helper.failsafe.active || helperBanner != nil || model.sensorProblem != nil
+        model.notice != nil || model.helper.failsafe.active || !model.fanProblems.isEmpty || model.guardHeld
+            || helperBanner != nil || model.fansSaturated || model.sensorProblem != nil
     }
 
     private struct HelperBannerInfo {

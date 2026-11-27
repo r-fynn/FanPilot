@@ -40,6 +40,14 @@ python3 Tools/Benchmark/bench.py --model <MODEL>             # auto,45,55,65,75,
 python3 Tools/Benchmark/bench.py --calibrate --model <MODEL> # temperature vs fan % at steady load
 ```
 
+## Fan management in the app
+
+Settings (Fans pane, Smart Cooling): "Cool by power" (start W, full-speed W, keep-for seconds) and "Keep fans running on power adapter" with a floor percent. The status line says "set by power (NN W)", "holding minimum (on adapter)" or "waiting for macOS to start the fans"; the CSV has a "Power Floor (%)" column and the drivers `power`, `hold`, `idle-stop`.
+
+Banners, in order: notice, failsafe, fan problem (red: a helper fault, a pending release to system control, or the SMC FBAD bit; one notification per episode), guard hold (orange: the helper holds the fans at maximum because the controller vanished while warm; "Release" hands them back), helper state, saturation (orange: demand-mode fans at 99 % or more, or the failsafe or a guard hold, for 180 s while the hot set is above the goal), sensor problem.
+
+When the helper refuses a takeover because macOS stopped the fan at idle (mode 3), the app shows nothing red: it backs off quietly and retries at once when the fan leaves mode 3. A reconnect that follows a request timeout keeps the command backoff.
+
 ## Releasing locally
 
 ```

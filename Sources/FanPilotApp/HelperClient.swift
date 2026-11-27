@@ -19,7 +19,10 @@ enum HelperAvailability: Equatable {
 
 /// Things the client reports to the model. Always delivered on the main queue.
 enum HelperUpdate {
-    case availability(HelperAvailability, hello: HelloReply?)
+    /// `afterTimeout`: the connection that ended before this was dropped because a request timed out
+    /// (the helper was busy, not gone), and no later connection has succeeded yet. The model keeps its
+    /// command backoff across such a reconnect.
+    case availability(HelperAvailability, hello: HelloReply?, afterTimeout: Bool)
     case status(StatusReply)
     /// The helper no longer owns these fans for us (sleep, failsafe, OS override, restart).
     case lostOwnership([Int])
@@ -62,6 +65,8 @@ final class HelperClient: @unchecked Sendable {
     private var reconnectWork: DispatchWorkItem?
     private var heartbeatTimer: DispatchSourceTimer?
     private var lastPublished: HelperAvailability?
+    /// The last connection ended in a request timeout; cleared when a connection succeeds or the client stops.
+    private var droppedByTimeout = false
 
     /// Called on the main queue.
     var onUpdate: (@Sendable (HelperUpdate) -> Void)?
@@ -155,7 +160,7 @@ final class HelperClient: @unchecked Sendable {
                         }
                     }
                 } catch {
-                    dropConnection(publish: true, reason: "\(error)")
+                    dropConnection(publish: true, reason: "\(error)", timedOut: Self.isTimeout(error))
                     return
                 }
             }
@@ -175,7 +180,7 @@ final class HelperClient: @unchecked Sendable {
                     publish(.helloRefreshed(info))
                 }
             } catch {
-                dropConnection(publish: true, reason: "\(error)")
+                dropConnection(publish: true, reason: "\(error)", timedOut: Self.isTimeout(error))
             }
         }
     }
@@ -276,13 +281,16 @@ final class HelperClient: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func dropConnection(publish shouldPublish: Bool, reason: String? = nil) {
+    private static func isTimeout(_ error: Error) -> Bool { (error as? LineSocketError) == .timeout }
+
+    private func dropConnection(publish shouldPublish: Bool, reason: String? = nil, timedOut: Bool = false) {
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
         connection?.close()
         connection = nil
         hello = nil
         ownedExpected.removeAll()
+        droppedByTimeout = shouldPublish && timedOut
         if shouldPublish {
             publishAvailability(.notRunning(reason.map { "Connection lost: \($0)" } ?? "Connection lost."), hello: nil)
             scheduleReconnect()
@@ -320,7 +328,7 @@ final class HelperClient: @unchecked Sendable {
                 publish(.status(reply))
             }
         } catch {
-            dropConnection(publish: true, reason: "\(error)")
+            dropConnection(publish: true, reason: "\(error)", timedOut: Self.isTimeout(error))
         }
     }
 
@@ -347,6 +355,8 @@ final class HelperClient: @unchecked Sendable {
         // Retries every few seconds would otherwise redraw the UI with identical state.
         if lastPublished == availability, hello == nil || availability != .connected { return }
         lastPublished = availability
-        publish(.availability(availability, hello: hello))
+        let afterTimeout = droppedByTimeout
+        if availability == .connected { droppedByTimeout = false }
+        publish(.availability(availability, hello: hello, afterTimeout: afterTimeout))
     }
 }

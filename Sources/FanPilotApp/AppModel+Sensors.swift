@@ -40,7 +40,11 @@ extension AppModel {
 
     func handle(snapshot new: SensorSnapshot) {
         guard !terminating else { return }
+        let newModes = Dictionary(new.fans.map { ($0.index, $0.mode) }, uniquingKeysWith: { _, last in last })
+        let oldModes = previousFanModes
+        previousFanModes = newModes
         snapshot = new
+        fanModesChanged(from: oldModes, to: newModes)
         // Assigning an unchanged @Published value still notifies every observer; skip the no-ops.
         if !hasSnapshot { hasSnapshot = true }
         if new.readings.isEmpty, new.fans.isEmpty {
@@ -76,6 +80,7 @@ extension AppModel {
                    cooling: CSVLogger.Cooling(power: socPower, batteryC: temps.battery,
                                               batteryPercent: lastOutput?.batteryPercent,
                                               feedforwardPercent: lastOutput?.feedforwardPercent,
+                                              powerFloorPercent: lastOutput?.powerFloorPercent,
                                               mode: controlMode?.rawValue ?? (hasFans ? "mixed" : ""),
                                               commandedPercent: commandedPercent, driver: csvDriver,
                                               failsafeActive: helper.failsafe.active,
@@ -214,6 +219,15 @@ extension AppModel {
                          body: "A sensor reached the safety limit\(temp). The helper forced the fans to maximum.",
                          repeatInterval: 600, sound: soundName) {
             logger.logAlert("Failsafe engaged\(temp)")
+        }
+    }
+
+    /// One notification per fault episode (the banner stays while it lasts).
+    func notifyFanProblem(_ problems: [String]) {
+        guard settings.alerts.useLocalNotifications else { return }
+        if notifier.post(key: "fan-fault", title: "Fan problem", body: problems.joined(separator: " "),
+                         repeatInterval: 600, sound: soundName) {
+            logger.logAlert("Fan problem: \(problems.joined(separator: " "))")
         }
     }
 

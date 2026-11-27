@@ -19,15 +19,22 @@ extension AppModel {
     func handle(helperUpdate update: HelperUpdate) {
         guard !terminating else { return }
         switch update {
-        case .availability(let availability, let hello):
+        case .availability(let availability, let hello, let afterTimeout):
             let wasConnected = helper.isConnected
             helper.availability = availability
             helper.hello = hello
-            if !availability.isConnected { helper.status = nil }
+            if !availability.isConnected {
+                helper.status = nil
+                fanProblems = []
+                guardHeld = false
+                fanFaultNotified = false
+            }
             // A new connection starts from scratch on both sides: the helper holds no fans for us,
             // so the controller must not assume it does.
             resetController(releasingFans: false)
-            clearCommandFailures()
+            // A reconnect after a request timeout means the helper was busy (a slow takeover), not new:
+            // keep the backoff, or the retries start again at once and keep it busy.
+            if !afterTimeout { clearCommandFailures() }
             if let hello {
                 controller.configuration.failsafeTempC = hello.failsafeTempC
                 controller.configuration.refreshIntervalSeconds = HelperClient.heartbeatInterval(leaseMax: hello.leaseMaxS)
@@ -43,6 +50,7 @@ extension AppModel {
         case .status(let status):
             let wasActive = helper.failsafe.active
             helper.status = status
+            updateFanProblems(status)
             if status.failsafe.active, !wasActive {
                 // The persistent banner in the menu and the window says it; no second notice.
                 if !status.failsafe.isBlind { history.recordSafetyTrip() }
@@ -65,7 +73,8 @@ extension AppModel {
                 claimedFans.remove(fan)
             }
             let reason = helper.status?.lastError.map { " (\($0))" } ?? ""
-            postNotice("The helper released fan control (sleep, a safety event, or the system took the fans back)\(reason). FanPilot will take over again.",
+            let guarded = guardHeld ? " The helper keeps the fans at maximum while warm." : ""
+            postNotice("The helper released fan control (sleep, a safety event, or the system took the fans back)\(reason). FanPilot will take over again.\(guarded)",
                        kind: .warning)
             requestControlTick(immediate: true)
 
@@ -86,6 +95,14 @@ extension AppModel {
         // temperature before the first takeover), and the user needs to hear about it.
         if code == .failsafeActive, helper.failsafe.active { return }
 
+        // macOS stopped this fan at idle and the helper will not take it over. That is a wait, not a
+        // fault: no banner, no notice. Back off like any refusal; the retry also fires at once when the
+        // fan's mode leaves 3 (see `fanModesChanged`).
+        if fan != nil, Self.isIdleStopRefusal(code: code, message: message) {
+            claimedFans.remove(fan!)
+            scheduleRetry(fan: fan!)
+            return
+        }
         let text = message.isEmpty ? code.rawValue : message
         helper.lastCommandError = text
         let key = "\(fan.map(String.init) ?? "-"):\(code.rawValue)"
@@ -101,18 +118,48 @@ extension AppModel {
             // Retrying cannot help. The helper may have re-discovered its fans (wake); ask once.
             if code != .badRequest { client.refreshHello() }
         default:
-            let failures = (commandFailures[fan] ?? 0) + 1
-            commandFailures[fan] = failures
-            let delay = min(60, 2 * pow(2, Double(failures - 1)))
-            retryWork[fan]?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.retryWork[fan] = nil
-                self.controller.markNeedsResend(fan: fan)
-                self.requestControlTick()
-            }
-            retryWork[fan] = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            scheduleRetry(fan: fan)
+        }
+    }
+
+    private func scheduleRetry(fan: Int) {
+        let failures = (commandFailures[fan] ?? 0) + 1
+        commandFailures[fan] = failures
+        let delay = min(60, 2 * pow(2, Double(failures - 1)))
+        retryWork[fan]?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.retryWork[fan] = nil
+            self.controller.markNeedsResend(fan: fan)
+            self.requestControlTick()
+        }
+        retryWork[fan] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// A fan that macOS had stopped at idle (mode 3) spins again: whatever was refused or backed off
+    /// meanwhile no longer applies, so send the intent again now.
+    func fanModesChanged(from old: [Int: Int], to new: [Int: Int]) {
+        var any = false
+        for (fan, mode) in new where old[fan] == FanStatus.idleStopMode && mode != FanStatus.idleStopMode {
+            clearCommandFailures(fan: fan)
+            controller.markNeedsResend(fan: fan)
+            any = true
+        }
+        if any { requestControlTick(immediate: true) }
+    }
+
+    /// Fan problems, guard holds and the notification for a new fault episode, from a status reply.
+    private func updateFanProblems(_ status: StatusReply) {
+        let problems = Self.fanProblemTexts(status.fans)
+        let held = status.fans.contains { $0.guardHold == true }
+        if problems != fanProblems { fanProblems = problems }
+        if held != guardHeld { guardHeld = held }
+        if problems.isEmpty {
+            fanFaultNotified = false
+        } else if !fanFaultNotified {
+            fanFaultNotified = true
+            notifyFanProblem(problems)
         }
     }
 
@@ -266,6 +313,7 @@ extension AppModel {
         if !commands.isEmpty { client.apply(commands) }
 
         updateTargetUnreachable(output: output, infos: infos, now: now)
+        updateSaturation(output: output, infos: infos, now: now)
         recordHistory()
 
         if output != lastOutput {
@@ -294,6 +342,21 @@ extension AppModel {
         }
         let unreachable = targetPinnedSince.map { now - $0 > 120 } ?? false
         if unreachable != targetUnreachable { targetUnreachable = unreachable }
+    }
+
+    /// Demand-mode fans at maximum (or the failsafe or a guard hold keeping them there) while the
+    /// hottest sensor is still above the goal; shown as a banner after `SaturationTimer.holdSeconds`.
+    private func updateSaturation(output: ControllerOutput, infos: [FanInfo], now: TimeInterval) {
+        let tooHot = (temps.hotSetMax ?? 0) > settings.policy.targetTempC
+        let atMax = output.directives.contains { directive in
+            guard [.boost, .curve, .target].contains(directive.mode), let goal = directive.goalRPM,
+                  let info = infos.first(where: { $0.index == directive.fanIndex }) else { return false }
+            return RPMMath.percent(forRPM: goal, limits: FanLimits(info)) >= 99
+        }
+        let forced = (helper.failsafe.active && !helper.failsafe.isBlind) || guardHeld
+        let saturated = tooHot && (atMax || forced)
+        let show = saturationTimer.update(saturated: saturated, now: now)
+        if show != fansSaturated { fansSaturated = show }
     }
 
     func policyDidChange(from old: Policy) {
@@ -419,6 +482,18 @@ extension AppModel {
     func updateBattery(_ change: (inout BatterySettings) -> Void) {
         var policy = settings.policy
         change(&policy.battery)
+        settings.policy = policy
+    }
+
+    func updatePowerFloor(_ change: (inout PowerFloorSettings) -> Void) {
+        var policy = settings.policy
+        change(&policy.powerFloor)
+        settings.policy = policy
+    }
+
+    func updateHold(_ change: (inout HoldSettings) -> Void) {
+        var policy = settings.policy
+        change(&policy.hold)
         settings.policy = policy
     }
 

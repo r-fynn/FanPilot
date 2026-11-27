@@ -24,6 +24,7 @@ final class CSVLogger: @unchecked Sendable {
         var batteryC: Double?
         var batteryPercent: Double?
         var feedforwardPercent: Double?
+        var powerFloorPercent: Double?
         /// Control mode (`curve`, `manual`, ... or `mixed`), the fastest fan's commanded speed and what decided it.
         var mode: String = ""
         var commandedPercent: Double?
@@ -128,10 +129,11 @@ final class CSVLogger: @unchecked Sendable {
         guard !names.isEmpty else { return }
         // Smart-cooling columns come last so older columns keep their positions.
         func fixed(_ value: Double?, _ format: String) -> String { value.map { String(format: format, $0) } ?? "" }
-        names += ["SoC (W)", "GPU (W)", "CPU (W)", "Battery (\(unit.symbol))", "Battery Demand (%)", "Power Demand (%)"]
+        names += ["SoC (W)", "GPU (W)", "CPU (W)", "Battery (\(unit.symbol))", "Battery Demand (%)", "Power Demand (%)", "Power Floor (%)"]
         values += [fixed(cooling.power?.socW, "%.2f"), fixed(cooling.power?.gpuW, "%.2f"), fixed(cooling.power?.cpuW, "%.2f"),
                    fixed(cooling.batteryC.map { unit.convert(fromCelsius: $0) }, "%.1f"),
-                   fixed(cooling.batteryPercent, "%.0f"), fixed(cooling.feedforwardPercent, "%.0f")]
+                   fixed(cooling.batteryPercent, "%.0f"), fixed(cooling.feedforwardPercent, "%.0f"),
+                   fixed(cooling.powerFloorPercent, "%.0f")]
         // Control columns after those, again so earlier columns keep their positions.
         names += ["Mode", "Commanded (%)", "Driver", "Failsafe Active", "Failsafe Sensor"]
         values += [cooling.mode, fixed(cooling.commandedPercent, "%.0f"), cooling.driver,
