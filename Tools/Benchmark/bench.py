@@ -143,6 +143,27 @@ def check_not_held(ctl):
         raise SystemExit(f"{HELD_MSG}: fans are currently held:\n  " + "\n  ".join(held))
 
 
+CAL_ATTEMPTS = 3
+
+
+def wait_failsafe_clear(ctl, limit=600):
+    """Block while the helper's thermal failsafe holds the fans at maximum."""
+    deadline = time.time() + limit
+    logged = False
+    def active():
+        try:
+            return bool((ctl.json("status", "--json").get("failsafe") or {}).get("active"))
+        except Exception:  # an old helper or the self-test's fake ctl: no failsafe report
+            return False
+    while active():
+        if not logged:
+            log("failsafe active (fans at maximum); waiting for it to clear")
+            logged = True
+        if time.time() >= deadline:
+            raise RuntimeError(f"failsafe stayed active for {limit} s")
+        time.sleep(2)
+
+
 def start_holder(ctl, pct, seconds):
     h = subprocess.Popen([ctl.path, "set", "all", f"{pct}%", "--hold", str(int(seconds))],
                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -712,6 +733,9 @@ def run_calibrate(args):
                 raise RuntimeError(f"fans stayed stopped by macOS for {args.prewarm_max:.0f} s")
             time.sleep(2)
         for lvl in levels:
+          for attempt in range(1, CAL_ATTEMPTS + 1):
+            # A failsafe trip (fans forced to max) invalidates the level; wait it out and redo the level.
+            wait_failsafe_clear(ctl)
             stop_holder(holder)
             holder = start_holder(ctl, lvl, args.cal_max + HOLD_MARGIN)
             sampler.set_expect(lvl, holder)
@@ -731,10 +755,13 @@ def run_calibrate(args):
                     break
                 if now - began >= args.cal_window and is_steady(sampler.rows, now, args.cal_window, args.cal_tol):
                     break
-            row = calibrate_row(lvl, sampler.rows, time.time(), args.cal_window, time.time() - began, valid, note)
-            table.append(row)
-            log(f"{lvl}%: {fmt(row['soc_w'])} W, {fmt(row['temp_max_c'])} C, {fmt(row['fan_rpm'], 0)} RPM ({note})")
-            write_calibration(outdir, table, args)
+            if valid or attempt == CAL_ATTEMPTS:
+                break
+            log(f"{lvl}%: {note}; retrying ({attempt}/{CAL_ATTEMPTS})")
+          row = calibrate_row(lvl, sampler.rows, time.time(), args.cal_window, time.time() - began, valid, note)
+          table.append(row)
+          log(f"{lvl}%: {fmt(row['soc_w'])} W, {fmt(row['temp_max_c'])} C, {fmt(row['fan_rpm'], 0)} RPM ({note})")
+          write_calibration(outdir, table, args)
     except KeyboardInterrupt:
         log("interrupted; fans restored to auto")
     finally:
@@ -985,7 +1012,7 @@ def parse_args(argv=None):
     p.add_argument("--out", default=str(REPO_ROOT / "bench-results" / datetime.now().strftime("%Y%m%d-%H%M%S")))
     p.add_argument("--calibrate", action="store_true",
                    help="calibration mode: steady load, step fixed fan levels, record steady temperature per level")
-    p.add_argument("--cal-levels", default="40,55,70,85,100")
+    p.add_argument("--cal-levels", default="100,85,70,55")
     p.add_argument("--cal-window", type=float, default=60, help="seconds the temperature must stay within --cal-tol")
     p.add_argument("--cal-tol", type=float, default=0.5, help="C of allowed temperature change over the window")
     p.add_argument("--cal-max", type=float, default=360, help="max seconds per calibration level")
