@@ -172,6 +172,62 @@ enum ReadCommands {
         return ExitCode.ok
     }
 
+    // MARK: power
+
+    static func power(_ arguments: [String]) throws -> Int32 {
+        var args = arguments
+        let interval = try CLISupport.takeOption("--interval", from: &args).map { text -> TimeInterval in
+            guard let seconds = Double(text), seconds.isFinite, (0.2...60).contains(seconds) else {
+                throw CLISupport.UsageError("--interval must be between 0.2 and 60 seconds")
+            }
+            return seconds
+        } ?? 1
+        let limit = try CLISupport.takeOption("--count", from: &args).map { text -> Int in
+            guard let n = Int(text), n > 0 else { throw CLISupport.UsageError("--count must be a positive number") }
+            return n
+        }
+        let json = CLISupport.takeFlag("--json", from: &args)
+        guard args.isEmpty else { throw CLISupport.UsageError("power takes only --interval, --count and --json") }
+
+        guard let reader = SoCPowerReader() else {
+            throw CLIError(message: "IOReport Energy Model is not available on this Mac")
+        }
+        let smc = try? IOKitSMC(access: .readOnly)
+        let pstr = FourCC("PSTR")
+        func systemWatts() -> Double? {
+            guard let smc, let value = try? smc.read(pstr).numericValue, value.isFinite else { return nil }
+            return value
+        }
+        let interrupt = InterruptFlag()
+        _ = reader.sample()  // primes the reader
+        var printed = 0
+        while !interrupt.isRaised {
+            Thread.sleep(forTimeInterval: interval)
+            guard let s = reader.sample() else { continue }
+            let system = systemWatts()
+            if json {
+                var fields: [String: Any] = [
+                    "t": Date().timeIntervalSince1970, "soc": s.socW, "cpu": s.cpuW, "gpu": s.gpuW,
+                    "ane": s.aneW, "dram": s.dramW,
+                ]
+                fields["system"] = system ?? NSNull()
+                if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+                   let text = String(data: data, encoding: .utf8) {
+                    print(text)
+                }
+            } else {
+                let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+                let sys = system.map { String(format: "%.1f W", $0) } ?? "-"
+                print(String(format: "%@  SoC %.1f W  (CPU %.1f  GPU %.1f  ANE %.1f  DRAM %.1f)  system %@",
+                             stamp, s.socW, s.cpuW, s.gpuW, s.aneW, s.dramW, sys))
+            }
+            fflush(stdout)
+            printed += 1
+            if let limit, printed >= limit { break }
+        }
+        return ExitCode.ok
+    }
+
     // MARK: smc-read
 
     static func smcRead(_ arguments: [String]) throws -> Int32 {
