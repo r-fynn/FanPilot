@@ -51,29 +51,27 @@ enum Fmt {
     /// One line about what a mode does, shown under the mode control and in its tooltip.
     static func modeDescription(_ mode: ControlMode) -> String {
         switch mode {
-        case .auto: return "macOS controls the fans (FanPilot only monitors)."
-        case .manual: return "Fans hold the speed you set."
-        case .max: return "Fans run at full speed."
-        case .boost: return "Rules raise the fans when a sensor passes a temperature; otherwise macOS controls them."
-        case .curve: return "Fan speed follows a temperature curve you draw; below the curve\u{2019}s start macOS controls them."
-        case .target: return "Fans adjust automatically to hold the chosen temperature (may run fast if it is unreachable)."
+        case .auto: return "macOS decides"
+        case .manual: return "Fixed speed you set"
+        case .max: return "Full speed"
+        case .boost: return "Faster above set temperatures"
+        case .curve: return "Speed follows your curve"
+        case .target: return "Holds a chosen temperature"
         }
     }
 
-    static let smartCoolingNote = "Smart Cooling may add speed for battery temperature or rising power."
-
-    /// Description of `mode`, with the Smart Cooling note for the modes it applies to.
+    /// Description of `mode`, noting Smart Cooling for the modes it applies to.
     static func modeCaption(_ mode: ControlMode) -> String {
         switch mode {
-        case .boost, .curve, .target: return modeDescription(mode) + " " + smartCoolingNote
+        case .boost, .curve, .target: return modeDescription(mode) + ", plus Smart Cooling"
         default: return modeDescription(mode)
         }
     }
 
-    /// Multi-line tooltip listing every mode.
+    /// Tooltip: one short line per mode.
     static func allModesHelp(usePercent: Bool) -> String {
         ControlMode.allCases.map { "\(segmentName($0, usePercent: usePercent)): \(modeDescription($0))" }
-            .joined(separator: "\n") + "\nFor Boost, Curve and Target: " + smartCoolingNote
+            .joined(separator: "\n")
     }
 
     /// Shorter label for the segmented control.
