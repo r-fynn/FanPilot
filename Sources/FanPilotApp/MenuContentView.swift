@@ -164,7 +164,7 @@ struct MenuFansBlock: View {
                 .padding(.horizontal, 14)
             TargetTempControl()
                 .padding(.horizontal, 14)
-            SmartCoolingLine()
+            FanStatusLine()
                 .padding(.horizontal, 14)
             if model.settings.lastMode != .auto, model.controlMode == .auto, model.canControlFans {
                 MenuItemButton(title: "Resume \(Fmt.modeName(model.settings.lastMode, usePercent: model.usePercent))",
@@ -309,13 +309,18 @@ struct SensorMenuRow: View {
     var body: some View {
         HStack(spacing: 6) {
             Text(reading.sensor.name).font(.system(size: 12)).lineLimit(1)
-                .foregroundStyle(reading.valid ? .primary : .secondary)
+                .foregroundStyle(reading.valid && !model.isParked(reading) ? .primary : .secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            LevelBar.temperature(reading.valid ? reading.value : nil, alerts: model.settings.alerts,
+            LevelBar.temperature(reading.valid && !model.isParked(reading) ? reading.value : nil, alerts: model.settings.alerts,
                                  sessionMax: model.snapshot.sessionMax[reading.id], height: 5)
                 .frame(width: 80)
-            TemperatureText(celsius: reading.valid ? reading.value : nil, bold: false)
-                .frame(width: 52, alignment: .trailing)
+            if model.isParked(reading) {
+                Text("parked").font(.system(size: 11)).foregroundStyle(.tertiary)
+                    .frame(width: 52, alignment: .trailing)
+            } else {
+                TemperatureText(celsius: reading.valid ? reading.value : nil, bold: false)
+                    .frame(width: 52, alignment: .trailing)
+            }
         }
         .padding(.leading, indent).padding(.trailing, 16).padding(.vertical, 1.5)
         .contextMenu {
@@ -371,12 +376,6 @@ struct MenuTailBlock: View {
                     model.confirmAndInstallHelper()
                 }
             }
-            MenuItemButton(title: "Check for Updates\u{2026}", symbol: "arrow.down.circle") {
-                Updater.checkForUpdates()
-            }
-            MenuItemButton(title: "About FanPilot", symbol: "info.circle", trailingNote: "by \(Credits.author)") {
-                Credits.showAboutPanel()
-            }
             MenuItemButton(title: "Quit FanPilot", symbol: "power", shortcut: "\u{2318}Q", key: "q") {
                 NSApp.terminate(nil)
             }
@@ -392,12 +391,20 @@ struct MenuTailBlock: View {
 struct HelperChip: View {
     @EnvironmentObject var model: AppModel
 
+    /// Shown only for problems: a healthy helper needs no chip.
+    private var healthy: Bool {
+        !model.installInProgress && !model.helper.failsafe.active
+            && model.helper.availability == .connected && !model.helper.monitorOnly
+    }
+
     var body: some View {
-        HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+        if !healthy {
+            HStack(spacing: 4) {
+                Circle().fill(color).frame(width: 7, height: 7)
+                Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            .help(HelperDescription.summary(model))
         }
-        .help(HelperDescription.summary(model))
     }
 
     private var label: String {
@@ -437,8 +444,7 @@ struct StatusBanner: View {
                     banner(symbol: "eye.slash.fill", tint: .orange,
                            text: "The helper cannot read temperatures, so the fans are back under system control.", action: nil)
                 } else {
-                    banner(symbol: "flame.fill", tint: .red,
-                           text: "Failsafe: a sensor got too hot, so the helper holds the fans at maximum.", action: nil)
+                    banner(symbol: "flame.fill", tint: .red, text: model.safetyLimitBannerText, action: nil)
                 }
             } else if let info = helperBanner {
                 banner(symbol: info.symbol, tint: info.tint, text: info.text,
@@ -474,6 +480,11 @@ struct StatusBanner: View {
             if model.helper.monitorOnly {
                 let why = model.helper.hello?.monitorReason ?? "no fan can be controlled safely"
                 return HelperBannerInfo(symbol: "eye", tint: .orange, text: "Monitor only: \(why).", action: nil, run: {})
+            }
+            if model.helperIsStale, !model.staleHelperDismissed {
+                return HelperBannerInfo(symbol: "arrow.triangle.2.circlepath", tint: .orange,
+                                        text: "Helper is older than the app. Reinstall: sudo scripts/install_helper.sh",
+                                        action: "Dismiss", run: { model.staleHelperDismissed = true })
             }
             return nil
         case .connecting:

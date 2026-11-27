@@ -89,6 +89,8 @@ final class AppModel: ObservableObject {
     @Published var controlSuspended = false
     /// Fans whose latest speed command the helper refused (cleared when a later command works).
     @Published var refusedFans: Set<Int> = []
+    /// The user dismissed the "helper is older than the app" banner (until the next launch).
+    @Published var staleHelperDismissed = false
 
     let hardware: HardwareInfo
 
@@ -102,6 +104,8 @@ final class AppModel: ObservableObject {
     var lastPowerSampleAt: TimeInterval = 0
     let notifier = Notifier()
     let logger = CSVLogger()
+    /// The last hour of temperatures, fan speed and power (main window strip) and today's totals.
+    let history = HistoryStore()
     let hotKeys = HotKeyManager()
 
     // MARK: Control state

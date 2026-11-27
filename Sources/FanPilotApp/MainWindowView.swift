@@ -77,6 +77,8 @@ private struct OverviewPage: View {
                 FansSection()
             }
             Divider()
+            HistoryStrip(store: model.history)
+            Divider()
             DiagnosticsSection()
         }
     }
@@ -179,7 +181,7 @@ struct FansSection: View {
                 if let text = hardwareStatusText {
                     Text(text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
-                SmartCoolingLine()
+                FanStatusLine()
                 Spacer(minLength: 8)
                 if model.controlMode == .manual {
                     Picker("Unit", selection: Binding(get: { model.manualUnit }, set: { model.setManualUnit($0) })) {
@@ -261,6 +263,8 @@ struct DiagnosticsSection: View {
                 DiagnosticRow(label: "Battery Health", status: model.diagnostics?.battery.status.light ?? .notApplicable,
                               text: model.diagnostics?.battery.message ?? "Checking\u{2026}")
                 if model.hasFans {
+                    DiagnosticRow(label: "Safety Limit", status: tripsToday == 0 ? .good : .problem,
+                                  text: tripsToday == 0 ? "Not tripped today" : "Safety limit tripped \(tripsToday)\u{00D7} today")
                     DiagnosticRow(label: "Fan Helper", status: helperLight, text: helperText) {
                         if !model.helper.isConnected, !model.installInProgress {
                             Button(HelperInstaller.isInstalledOnDisk ? "Reinstall\u{2026}" : "Install\u{2026}") {
@@ -275,6 +279,8 @@ struct DiagnosticsSection: View {
             .padding(.bottom, 12)
         }
     }
+
+    private var tripsToday: Int { model.history.safetyTrips() }
 
     private var helperLight: LightStatus {
         if model.helper.failsafe.active { return .problem }

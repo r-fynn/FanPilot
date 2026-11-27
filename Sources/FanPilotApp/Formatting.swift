@@ -43,7 +43,7 @@ enum Fmt {
         case .manual: return "Manual"
         case .max: return "Max"
         case .boost: return usePercent ? "Auto Boost" : "Auto Max"
-        case .curve: return "Curve"
+        case .curve: return "Smart"
         case .target: return "Target"
         }
     }
@@ -68,9 +68,18 @@ enum Fmt {
         }
     }
 
-    /// Tooltip: one short line per mode.
-    static func allModesHelp(usePercent: Bool) -> String {
-        ControlMode.allCases.map { "\(segmentName($0, usePercent: usePercent)): \(modeDescription($0))" }
+    /// Tooltip line of a mode: short, lower case after the name.
+    static func tooltipDescription(_ mode: ControlMode) -> String {
+        switch mode {
+        case .curve: return "follows your curve + Smart Cooling"
+        case .manual: return "fixed speed you set"
+        default: return modeDescription(mode)
+        }
+    }
+
+    /// Tooltip: one short line per mode offered.
+    static func modesHelp(_ modes: [ControlMode], usePercent: Bool) -> String {
+        modes.map { "\(segmentName($0, usePercent: usePercent)): \(tooltipDescription($0))" }
             .joined(separator: "\n")
     }
 

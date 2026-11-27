@@ -6,9 +6,8 @@ import SwiftUI
 // Fan controls shared by the menu panel and the main window: the mode control, the link toggle,
 // and the gauge with the overlaid target slider.
 
-/// The mode control: System | Manual | Max | Boost | Curve.
-///
-/// FanPilot offers every mode directly; none is hidden behind a preference.
+/// The mode control: System | Smart | Manual. Max, Boost and Target appear when "Show all modes" is
+/// on in Settings > Fans > Advanced (or while one of them is the active mode).
 /// Segments are disabled while the helper cannot drive the fans, except System, which is always
 /// available so a user can always get back to automatic control.
 struct FanModeControl: View {
@@ -28,7 +27,7 @@ struct FanModeControl: View {
 
     private var picker: some View {
         Picker("Fan mode", selection: selection) {
-            ForEach(ControlMode.allCases, id: \.self) { mode in
+            ForEach(modes, id: \.self) { mode in
                 Text(Fmt.segmentName(mode, usePercent: model.usePercent))
                     .tag(Optional(mode))
                     .disabled(mode != .auto && !model.canControlFans)
@@ -37,8 +36,10 @@ struct FanModeControl: View {
         .pickerStyle(.segmented)
         .labelsHidden()
         .controlSize(controlSize)
-        .help(model.canControlFans ? Fmt.allModesHelp(usePercent: model.usePercent) : "Fan control needs the helper")
+        .help(model.canControlFans ? Fmt.modesHelp(modes, usePercent: model.usePercent) : "Fan control needs the helper")
     }
+
+    private var modes: [ControlMode] { model.visibleModes(including: model.controlMode) }
 
     private var selection: Binding<ControlMode?> {
         Binding(get: { model.controlMode },
@@ -160,32 +161,27 @@ struct FanGauge: View {
     }
 }
 
-/// Describes what the controller is doing with a fan, in a few words.
+/// Describes what the controller is doing with a fan, in a few words, leading with the speed.
 @MainActor
 enum FanActivity {
     static func caption(fan: FanInfo, model: AppModel) -> String {
         let policy = model.settings.policy.fanPolicy(at: fan.index)
-        if policy.mode == .auto { return "System control" }
+        if policy.mode == .auto { return "macOS in control" }
         if !model.helper.controllableFans.contains(fan.index) {
-            return model.helper.failsafe.active ? (model.helper.failsafe.isBlind ? "System control (no temperatures)" : "Failsafe active") : "Monitor only"
+            return model.helper.failsafe.active ? (model.helper.failsafe.isBlind ? "macOS in control (no temperatures)" : "Safety limit: full speed") : "Monitor only"
         }
         if model.helper.failsafe.active {
-            return model.helper.failsafe.isBlind ? "System control (helper cannot read temperatures)" : "Failsafe: maximum speed"
+            return model.helper.failsafe.isBlind ? "macOS in control (no temperatures)" : "Safety limit: full speed"
         }
-        // The helper turned the last command down: the target below was never applied.
+        // The helper turned the last command down: the speed below was never applied.
         if model.refusedFans.contains(fan.index) { return "Not applied: the helper refused the command" }
         guard let directive = model.directive(forFan: fan.index) else { return Fmt.modeName(policy.mode, usePercent: model.usePercent) }
         switch directive.command {
         case .auto:
-            return [.boost, .curve, .target].contains(policy.mode) ? "\(Fmt.modeName(policy.mode, usePercent: model.usePercent)): idle" : "System control"
+            return [.boost, .curve, .target].contains(policy.mode) ? "Idle, macOS in control" : "macOS in control"
         case .rpm(let rpm):
-            let limits = FanLimits(fan)
-            let percent = Int(RPMMath.percent(forRPM: rpm, limits: limits).rounded())
-            let arrow = directive.isRamping ? "\u{2197} " : ""
-            if policy.mode == .manual, policy.manualUnit == .percent {
-                return "Target \(arrow)\(percent)%  (\(Fmt.rpm(rpm)))"
-            }
-            return "Target \(arrow)\(Fmt.rpm(rpm))  (\(percent)%)"
+            let percent = Int(RPMMath.percent(forRPM: rpm, limits: FanLimits(fan)).rounded())
+            return directive.isRamping ? "Heading to \(percent) % \u{00B7} \(Fmt.rpm(rpm))" : "Holding \(percent) %"
         }
     }
 }
@@ -232,7 +228,7 @@ struct MainFanCard: View {
                 Spacer()
                 if model.fanCount > 1, model.canControlFans {
                     Menu {
-                        ForEach(ControlMode.allCases, id: \.self) { mode in
+                        ForEach(model.visibleModes(including: policy.mode), id: \.self) { mode in
                             Button(Fmt.modeName(mode, usePercent: model.usePercent)) { model.setFanMode(mode, fan: info.index) }
                         }
                     } label: {
