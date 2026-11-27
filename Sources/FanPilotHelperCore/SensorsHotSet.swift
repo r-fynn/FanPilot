@@ -17,8 +17,13 @@ public final class SensorsHotSetProvider: HotSetProvider {
     private let engine: SensorEngine
     private var prepared = false
 
-    public init(smc: SMCClient, hardware: HardwareInfo = .current()) {
-        self.engine = SensorEngine(smc: smc, hardware: hardware)
+    /// - Parameter hidProvider: replaces the live HID read (tests); nil reads the real sensors.
+    public init(smc: SMCClient, hardware: HardwareInfo = .current(), hidProvider: SensorEngine.HIDProvider? = nil) {
+        if let hidProvider {
+            self.engine = SensorEngine(smc: smc, hardware: hardware, hidProvider: hidProvider)
+        } else {
+            self.engine = SensorEngine(smc: smc, hardware: hardware)
+        }
     }
 
     public func refresh() {

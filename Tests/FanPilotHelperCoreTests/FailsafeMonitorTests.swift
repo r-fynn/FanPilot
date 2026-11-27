@@ -493,7 +493,8 @@ final class HotSetReaderTests: XCTestCase {
     private func m5Provider(_ smc: SMCClient) -> SensorsHotSetProvider {
         SensorsHotSetProvider(smc: smc, hardware: HardwareInfo(model: "Mac17,8", isAppleSilicon: true,
                                                                perfLevels: [PerfLevel(name: "Super", physicalCPUs: 6),
-                                                                            PerfLevel(name: "Performance", physicalCPUs: 12)]))
+                                                                            PerfLevel(name: "Performance", physicalCPUs: 12)]),
+                              hidProvider: { _ in [] })    // no live HID die sensors in a unit test
     }
 
     func testSensorsBackedProviderIgnoresHeldValues() {
