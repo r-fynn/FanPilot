@@ -55,6 +55,9 @@ struct Harness {
     var policy: Policy
     var fans: [FanInput]
     var powerSource = PowerSource.adapter
+    /// Hottest battery sensor and SoC power fed to every step (nil: not available).
+    var batteryC: Double?
+    var powerW: Double?
     var now: TimeInterval = 0
 
     init(policy: Policy, fans: [FanInput] = TestFans.inputs()) {
@@ -66,14 +69,20 @@ struct Harness {
     @discardableResult
     mutating func step(to t: TimeInterval, temp celsius: Double?) -> ControllerOutput {
         now = t
-        let temps = celsius.map { TemperatureInputs.uniform($0, sampledAt: t) } ?? .none
-        return controller.update(policy: policy, fans: fans, temps: temps, powerSource: powerSource, now: t)
+        var temps = celsius.map { TemperatureInputs.uniform($0, sampledAt: t) } ?? .none
+        if let batteryC {
+            temps.sampledAt = t
+            temps.battery = batteryC
+        }
+        return controller.update(policy: policy, fans: fans, temps: temps, powerSource: powerSource,
+                                 powerW: powerW, now: t)
     }
 
     @discardableResult
     mutating func step(to t: TimeInterval, temps: TemperatureInputs) -> ControllerOutput {
         now = t
-        return controller.update(policy: policy, fans: fans, temps: temps, powerSource: powerSource, now: t)
+        return controller.update(policy: policy, fans: fans, temps: temps, powerSource: powerSource,
+                                 powerW: powerW, now: t)
     }
 }
 

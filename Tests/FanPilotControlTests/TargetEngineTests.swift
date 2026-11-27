@@ -50,6 +50,30 @@ final class TargetEngineTests: XCTestCase {
         XCTAssertEqual(outputs.reduce(0, +) / Double(outputs.count), 37.5, accuracy: 3)
     }
 
+    func testGainsFromTheSettingsChangeTheOutput() {
+        var soft = TargetEngine(), hard = TargetEngine()
+        let temps = TemperatureInputs.uniform(83, sampledAt: 0)
+        let a = soft.evaluate(targetC: 80, settings: TargetSettings(proportionalGain: 4), temps: temps)!
+        let b = hard.evaluate(targetC: 80, settings: TargetSettings(proportionalGain: 12), temps: temps)!
+        XCTAssertEqual(a, 12, accuracy: 1e-9)
+        XCTAssertEqual(b, 36, accuracy: 1e-9)
+        // The integral gain scales the slow part.
+        let c = soft.evaluate(targetC: 80, settings: TargetSettings(proportionalGain: 4, integralGain: 1),
+                              temps: .uniform(83, sampledAt: 2))!
+        XCTAssertEqual(c, 12 + 3 * 1 * 2, accuracy: 1e-9)
+    }
+
+    func testChangingTheGainsKeepsTheIntegrator() {
+        var engine = TargetEngine()
+        _ = engine.evaluate(targetC: 80, temps: .uniform(83, sampledAt: 0))
+        _ = engine.evaluate(targetC: 80, temps: .uniform(83, sampledAt: 4))
+        let before = engine.integral
+        XCTAssertGreaterThan(before, 0)
+        _ = engine.evaluate(targetC: 80, settings: TargetSettings(proportionalGain: 20, integralGain: 0),
+                            temps: .uniform(83, sampledAt: 5))
+        XCTAssertEqual(engine.integral, before, accuracy: 1e-9)
+    }
+
     func testNoWindupWhileSaturated() {
         var engine = TargetEngine()
         for second in 0..<300 { _ = engine.evaluate(targetC: 80, temps: .uniform(100, sampledAt: Double(second))) }

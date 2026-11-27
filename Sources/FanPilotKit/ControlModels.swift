@@ -300,6 +300,122 @@ public struct CurveSettings: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Battery-aware cooling: asks for fan speed when the battery gets warm, whatever the CPU does.
+/// Linear from 0% at `startC` to `maxPercent` at `fullC`, flat above.
+public struct BatterySettings: Codable, Equatable, Hashable, Sendable {
+    public var enabled: Bool
+    public var startC: Double
+    public var fullC: Double
+    /// 0...100, fraction of the fan's `[min, max]` range demanded at `fullC` and above.
+    public var maxPercent: Double
+
+    public init(enabled: Bool = true, startC: Double = 35, fullC: Double = 42, maxPercent: Double = 60) {
+        self.enabled = enabled
+        self.startC = startC
+        self.fullC = fullC
+        self.maxPercent = maxPercent
+    }
+
+    private enum CodingKeys: String, CodingKey { case enabled, startC, fullC, maxPercent }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(enabled: c.value(.enabled, default: true),
+                  startC: c.value(.startC, default: 35),
+                  fullC: c.value(.fullC, default: 42),
+                  maxPercent: c.value(.maxPercent, default: 60))
+    }
+
+    public func normalized() -> BatterySettings {
+        var copy = self
+        copy.startC = sanitized(copy.startC, in: 25...50, fallback: 35)
+        copy.fullC = sanitized(copy.fullC, in: (copy.startC + 1)...60, fallback: max(42, copy.startC + 1))
+        copy.maxPercent = sanitized(copy.maxPercent, in: 0...100, fallback: 60)
+        return copy
+    }
+}
+
+/// Power feedforward: raises the fans when SoC power climbs faster than its own slow average (a
+/// workload starting), before the temperatures have had time to follow.
+public struct FeedforwardSettings: Codable, Equatable, Hashable, Sendable {
+    public var enabled: Bool
+    /// Fast minus slow average (watts) that is ignored.
+    public var deadbandW: Double
+    /// Percent of the fan range per watt above the deadband.
+    public var percentPerWatt: Double
+    public var maxPercent: Double
+    public var fastTauS: Double
+    public var slowTauS: Double
+
+    public init(enabled: Bool = true, deadbandW: Double = 3, percentPerWatt: Double = 3,
+                maxPercent: Double = 60, fastTauS: Double = 2, slowTauS: Double = 30) {
+        self.enabled = enabled
+        self.deadbandW = deadbandW
+        self.percentPerWatt = percentPerWatt
+        self.maxPercent = maxPercent
+        self.fastTauS = fastTauS
+        self.slowTauS = slowTauS
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, deadbandW, percentPerWatt, maxPercent, fastTauS, slowTauS
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(enabled: c.value(.enabled, default: true),
+                  deadbandW: c.value(.deadbandW, default: 3),
+                  percentPerWatt: c.value(.percentPerWatt, default: 3),
+                  maxPercent: c.value(.maxPercent, default: 60),
+                  fastTauS: c.value(.fastTauS, default: 2),
+                  slowTauS: c.value(.slowTauS, default: 30))
+    }
+
+    public func normalized() -> FeedforwardSettings {
+        var copy = self
+        copy.deadbandW = sanitized(copy.deadbandW, in: 0...30, fallback: 3)
+        copy.percentPerWatt = sanitized(copy.percentPerWatt, in: 0...20, fallback: 3)
+        copy.maxPercent = sanitized(copy.maxPercent, in: 0...100, fallback: 60)
+        copy.fastTauS = sanitized(copy.fastTauS, in: 0.5...30, fallback: 2)
+        copy.slowTauS = sanitized(copy.slowTauS, in: 5...300, fallback: 30)
+        copy.slowTauS = max(copy.slowTauS, 2 * copy.fastTauS)
+        return copy
+    }
+}
+
+/// Gains of Target mode's PI controller.
+public struct TargetSettings: Codable, Equatable, Hashable, Sendable {
+    /// Percent of the fan range per degree above the target.
+    public var proportionalGain: Double
+    /// Percent per degree-second above the target.
+    public var integralGain: Double
+    /// Moving-average factor on the input temperature (0 < alpha <= 1).
+    public var emaAlpha: Double
+
+    public init(proportionalGain: Double = 8, integralGain: Double = 0.3, emaAlpha: Double = 0.3) {
+        self.proportionalGain = proportionalGain
+        self.integralGain = integralGain
+        self.emaAlpha = emaAlpha
+    }
+
+    private enum CodingKeys: String, CodingKey { case proportionalGain, integralGain, emaAlpha }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(proportionalGain: c.value(.proportionalGain, default: 8),
+                  integralGain: c.value(.integralGain, default: 0.3),
+                  emaAlpha: c.value(.emaAlpha, default: 0.3))
+    }
+
+    public func normalized() -> TargetSettings {
+        var copy = self
+        copy.proportionalGain = sanitized(copy.proportionalGain, in: 0.5...50, fallback: 8)
+        copy.integralGain = sanitized(copy.integralGain, in: 0...5, fallback: 0.3)
+        copy.emaAlpha = sanitized(copy.emaAlpha, in: 0.05...1, fallback: 0.3)
+        return copy
+    }
+}
+
 /// The complete control intent: per-fan modes plus the shared rule and curve configuration.
 public struct Policy: Codable, Equatable, Hashable, Sendable {
     /// One entry per fan, by fan index. May be shorter than the fan count (missing entries behave
@@ -311,21 +427,31 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
     public var curve: CurveSettings
     /// Target mode: the hottest CPU/GPU/SoC temperature to hold, in Celsius.
     public var targetTempC: Double
+    public var target: TargetSettings
+    public var battery: BatterySettings
+    public var feedforward: FeedforwardSettings
 
     public static let defaultTargetTempC: Double = 80
     public static let targetTempRange: ClosedRange<Double> = 50...90
 
     public init(perFan: [FanPolicy] = [], linkFans: Bool = true,
                 boost: BoostSettings = BoostSettings(), curve: CurveSettings = CurveSettings(),
-                targetTempC: Double = Policy.defaultTargetTempC) {
+                targetTempC: Double = Policy.defaultTargetTempC,
+                target: TargetSettings = TargetSettings(), battery: BatterySettings = BatterySettings(),
+                feedforward: FeedforwardSettings = FeedforwardSettings()) {
         self.perFan = perFan
         self.linkFans = linkFans
         self.boost = boost
         self.curve = curve
         self.targetTempC = targetTempC
+        self.target = target
+        self.battery = battery
+        self.feedforward = feedforward
     }
 
-    private enum CodingKeys: String, CodingKey { case perFan, linkFans, boost, curve, targetTempC }
+    private enum CodingKeys: String, CodingKey {
+        case perFan, linkFans, boost, curve, targetTempC, target, battery, feedforward
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -345,7 +471,10 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
                   linkFans: c.value(.linkFans, default: true),
                   boost: c.value(.boost, default: BoostSettings()),
                   curve: c.value(.curve, default: CurveSettings()),
-                  targetTempC: c.value(.targetTempC, default: Policy.defaultTargetTempC))
+                  targetTempC: c.value(.targetTempC, default: Policy.defaultTargetTempC),
+                  target: c.value(.target, default: TargetSettings()),
+                  battery: c.value(.battery, default: BatterySettings()),
+                  feedforward: c.value(.feedforward, default: FeedforwardSettings()))
     }
 
     /// Policy of fan `index`; the default (auto) if none is stored.
@@ -385,6 +514,9 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
         }
         copy.boost = copy.boost.normalized()
         copy.curve = copy.curve.normalized()
+        copy.target = copy.target.normalized()
+        copy.battery = copy.battery.normalized()
+        copy.feedforward = copy.feedforward.normalized()
         copy.targetTempC = sanitized(copy.targetTempC, in: Self.targetTempRange, fallback: Self.defaultTargetTempC)
         return copy
     }

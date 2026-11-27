@@ -10,15 +10,16 @@ import FanPilotKit
 /// The integral only advances on a new sensor sample (like the curve smoothing) and stops growing
 /// while the output is saturated, so a long stay at 0% or 100% does not wind it up.
 public struct TargetEngine: Equatable, Sendable {
+    /// Default gains (see `TargetSettings`); the engine uses the settings passed to `evaluate`.
     /// Percent of the fan range per degree above the target.
-    public static let proportionalGain: Double = 8
+    public static let proportionalGain: Double = TargetSettings().proportionalGain
     /// Percent per degree-second above the target.
-    public static let integralGain: Double = 0.3
+    public static let integralGain: Double = TargetSettings().integralGain
     /// A longer gap between samples (sleep, a stalled poll) counts as this many seconds.
     public static let maxStepSeconds: TimeInterval = 5
     /// Moving-average factor on the input (as the curve's default): the hottest sensor jitters by
     /// 1-2 C between reads, which the proportional gain would otherwise turn into fan hunting.
-    public static let emaAlpha: Double = 0.3
+    public static let emaAlpha: Double = TargetSettings().emaAlpha
 
     public private(set) var integral: Double = 0
     public private(set) var percent: Double?
@@ -32,20 +33,22 @@ public struct TargetEngine: Equatable, Sendable {
     }
 
     /// Percent to demand (0...100), or nil until a temperature has been seen. With no readable
-    /// temperature the last output is held; `FanController` releases the fans after its blind timeout.
-    public mutating func evaluate(targetC: Double, temps: TemperatureInputs) -> Double? {
+    /// temperature the last output is held (changing the gains never resets the integrator); `FanController` releases the fans after its blind timeout.
+    public mutating func evaluate(targetC: Double, settings rawSettings: TargetSettings = TargetSettings(),
+                          temps: TemperatureInputs) -> Double? {
+        let settings = rawSettings.normalized()
         guard let temp = temps.emergencyTemperature, lastSampleAt != temps.sampledAt else { return percent }
         let dt = lastSampleAt.map { Swift.min(Swift.max(temps.sampledAt - $0, 0), Self.maxStepSeconds) } ?? 0
         lastSampleAt = temps.sampledAt
-        let smoothed = smoothedTempC.map { $0 + Self.emaAlpha * (temp - $0) } ?? temp
+        let smoothed = smoothedTempC.map { $0 + settings.emaAlpha * (temp - $0) } ?? temp
         smoothedTempC = smoothed
 
         let error = smoothed - targetC
-        let p = Self.proportionalGain * error
+        let p = settings.proportionalGain * error
         // Anti-windup: no more integral while the output is already pinned at 100% and still too hot.
         // Below the target it always drains (clamped at 0), so the fans come back down.
         if !(p + integral >= 100 && error > 0) {
-            integral = Swift.min(Swift.max(integral + Self.integralGain * error * dt, 0), 100)
+            integral = Swift.min(Swift.max(integral + settings.integralGain * error * dt, 0), 100)
         }
 
         let out = Swift.min(Swift.max(p + integral, 0), 100)

@@ -32,7 +32,11 @@ public struct ControllerOutput: Equatable, Sendable {
     public var activeBoostRuleIDs: [UUID]
     /// Percent the curve currently demands, if any fan uses the curve.
     public var curvePercent: Double?
-
+    /// Percent the battery-aware cooling currently demands, if any fan is demand-driven and the
+    /// battery is warm enough.
+    public var batteryPercent: Double?
+    /// Percent the power feedforward currently demands, if any.
+    public var feedforwardPercent: Double?
     public func directive(forFan index: Int) -> FanDirective? {
         directives.first { $0.fanIndex == index }
     }
@@ -58,6 +62,10 @@ public struct ControllerOutput: Equatable, Sendable {
 ///   come from `policy.boost`.
 /// - target: `TargetEngine` (PI on the hot set towards `policy.targetTempC`), then the same ramp
 ///   and release as the curve, 0% included.
+///
+/// Boost, Curve and Target fans additionally follow the maximum of the mode's demand, the battery
+/// demand (`BatteryDemand`) and the power feedforward demand (`FeedforwardEngine`); with all of
+/// them nil the fan is eased to its minimum and released as usual.
 ///
 /// Emergency: when the hot set is within `emergencyMarginC` of the failsafe temperature, ramp-ups
 /// in Boost/Curve are bypassed. Auto, Manual and Max are not overridden here; the root helper's own
@@ -102,6 +110,7 @@ public struct FanController: Sendable {
     private var boost = BoostEngine()
     private var curve = CurveEngine()
     private var target = TargetEngine()
+    private var feedforward = FeedforwardEngine()
     private var fanStates: [Int: FanState] = [:]
     private var blindSince: TimeInterval?
 
@@ -115,6 +124,7 @@ public struct FanController: Sendable {
         boost.reset()
         curve.reset()
         target.reset()
+        feedforward.reset()
         fanStates.removeAll()
         blindSince = nil
     }
@@ -131,7 +141,8 @@ public struct FanController: Sendable {
     // MARK: Update
 
     public mutating func update(policy: Policy, fans fanInputs: [FanInput], temps: TemperatureInputs,
-                                powerSource: PowerSource, now: TimeInterval) -> ControllerOutput {
+                                powerSource: PowerSource, powerW: Double? = nil,
+                                now: TimeInterval) -> ControllerOutput {
         let parameters = DemandFollower.Parameters(policy.boost.normalized())
         let inputs = Dictionary(fanInputs.map { ($0.index, $0) }, uniquingKeysWith: { _, last in last })
         let order = inputs.keys.sorted()
@@ -192,9 +203,21 @@ public struct FanController: Sendable {
             target.reset()
         } else {
             let goal = min(max(policy.targetTempC, Policy.targetTempRange.lowerBound), Policy.targetTempRange.upperBound)
-            targetPercent = target.evaluate(targetC: goal.isFinite ? goal : Policy.defaultTargetTempC, temps: temps)
+            targetPercent = target.evaluate(targetC: goal.isFinite ? goal : Policy.defaultTargetTempC,
+                                            settings: policy.target, temps: temps)
         }
         let targetDemand: Double? = (targetPercent ?? 0) > 0 ? targetPercent : nil
+
+        // Supplementary demands, only while some fan is demand-driven.
+        let anyDemandDriven = !(boostFans.isEmpty && curveFans.isEmpty && targetFans.isEmpty)
+        var batteryPercent: Double?
+        var feedforwardPercent: Double?
+        if anyDemandDriven && !sensorsLost {
+            batteryPercent = BatteryDemand.percent(batteryC: temps.battery, settings: policy.battery)
+            feedforwardPercent = feedforward.evaluate(powerW: powerW, settings: policy.feedforward, now: now)
+        } else {
+            feedforward.reset()
+        }
 
         let manualTargets = Self.manualTargets(policy: policy, inputs: inputs,
                                                manualFans: order.filter { modes[$0] == .manual })
@@ -229,12 +252,13 @@ public struct FanController: Sendable {
                     state.follower.reset()
                     command = .auto
                 } else {
-                    let demand: Double?
+                    var demand: Double?
                     switch mode {
                     case .boost: demand = boostEvaluation.goals[index]?.percent
                     case .curve: demand = curveDemand
                     default: demand = targetDemand
                     }
+                    demand = [demand, batteryPercent, feedforwardPercent].compactMap { $0 }.max()
                     command = state.follower.update(
                         demandPercent: demand, limits: fan.limits,
                         startRPM: Self.takeoverStartRPM(state: state, fan: fan),
@@ -252,7 +276,8 @@ public struct FanController: Sendable {
 
         return ControllerOutput(directives: directives, emergency: emergency, sensorsLost: sensorsLost,
                                 activeBoostRuleIDs: boostEvaluation.activeRuleIDs,
-                                curvePercent: curveFans.isEmpty ? nil : curveOutput.percent)
+                                curvePercent: curveFans.isEmpty ? nil : curveOutput.percent,
+                                batteryPercent: batteryPercent, feedforwardPercent: feedforwardPercent)
     }
 
     // MARK: Helpers

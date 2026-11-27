@@ -17,19 +17,22 @@ public struct TemperatureInputs: Equatable, Sendable {
     /// Hottest of the failsafe hot set (CPU, GPU, SoC die). Used for the emergency ramp bypass;
     /// falls back to `highest` when nil.
     public var hotSetMax: Double?
+    /// Hottest valid battery sensor. Not part of the hot set or the emergency temperature.
+    public var battery: Double?
     /// Valid readings by `Sensor.id`, for rules and curves bound to a single sensor.
     public var sensors: [String: Double]
 
     public init(sampledAt: TimeInterval = 0,
                 computerAverage: Double? = nil, highest: Double? = nil,
                 averageCPU: Double? = nil, highestCPU: Double? = nil,
-                hotSetMax: Double? = nil, sensors: [String: Double] = [:]) {
+                hotSetMax: Double? = nil, battery: Double? = nil, sensors: [String: Double] = [:]) {
         self.sampledAt = sampledAt
         self.computerAverage = Self.finite(computerAverage)
         self.highest = Self.finite(highest)
         self.averageCPU = Self.finite(averageCPU)
         self.highestCPU = Self.finite(highestCPU)
         self.hotSetMax = Self.finite(hotSetMax)
+        self.battery = Self.finite(battery)
         self.sensors = sensors.filter { $0.value.isFinite }
     }
 
@@ -50,6 +53,7 @@ public struct TemperatureInputs: Equatable, Sendable {
         var soc: [Double] = []
         var byID: [String: Double] = [:]
         var hot: Double?
+        var battery: Double?
 
         for reading in readings {
             // An over-range value on a hot-set sensor is invalid for display but must still push
@@ -65,6 +69,7 @@ public struct TemperatureInputs: Equatable, Sendable {
             switch reading.sensor.area {
             case .cpu: cpu.append(value)
             case .soc: soc.append(value)
+            case .battery: battery = Swift.max(battery ?? -.infinity, value)
             default: break
             }
             if Self.hotSetAreas.contains(reading.sensor.area) {
@@ -80,6 +85,7 @@ public struct TemperatureInputs: Equatable, Sendable {
                   averageCPU: Self.mean(cpuGroup) ?? Self.mean(all),
                   highestCPU: cpuGroup.max() ?? highest,
                   hotSetMax: hot,
+                  battery: battery,
                   sensors: byID)
     }
 
@@ -103,7 +109,7 @@ public struct TemperatureInputs: Equatable, Sendable {
     /// True if at least one usable temperature is present.
     public var hasData: Bool {
         highest != nil || hotSetMax != nil || highestCPU != nil || computerAverage != nil
-            || averageCPU != nil || !sensors.isEmpty
+            || averageCPU != nil || battery != nil || !sensors.isEmpty
     }
 
     private static let hotSetAreas: Set<SensorArea> = [.cpu, .gpu, .soc]
