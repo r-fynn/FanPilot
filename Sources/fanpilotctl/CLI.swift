@@ -25,7 +25,9 @@ enum CLI {
       list [--json]                      fans, limits and live speeds
       sensors [--all] [--json]           temperature sensors (--all includes the 'Other' group)
       watch [--interval S] [--count N]   live fans and temperatures
-      smc-read KEY...                    raw SMC key (debugging)
+      power [--interval S] [--count N] [--json]
+                                         SoC power (CPU/GPU/ANE/DRAM) and system watts
+      smc-read KEY...                  raw SMC key (debugging)
 
     Talking to the helper:
       status [--json]                    what the helper is doing right now
@@ -68,6 +70,7 @@ enum CLI {
             case "list": return try ReadCommands.list(args)
             case "sensors": return try ReadCommands.sensors(args)
             case "watch": return try ReadCommands.watch(args)
+            case "power": return try ReadCommands.power(args)
             case "smc-read": return try ReadCommands.smcRead(args)
             case "status": return try DaemonCommands.status(args)
             case "daemon-ping": return try DaemonCommands.ping(args)
