@@ -580,6 +580,32 @@ final class FanWriterTests: XCTestCase {
         XCTAssertTrue(writer.pendingReleases.isEmpty)
     }
 
+    /// Measured on an M4 Pro: a fan left in manual with target 0 and every mode write refused (0x82)
+    /// sat stopped under load. A stuck release must hold a cooling speed until auto sticks.
+    func testAStuckReleaseNeverLeavesTheFanStopped() throws {
+        let smc = MockSMC.appleSilicon()
+        let (writer, _) = makeWriter(smc)
+        try writer.takeover(fan: 1, rpm: 3000)
+        smc.setFloat("F1Tg", 0, attributes: 0xd4)                                  // the target ended up at 0
+        smc.behavior = { key, bytes, _ in key == "F1md" && bytes == [0] ? .fail(0x82) : .apply }
+
+        guard case .pending = writer.release(fan: 1, reason: "test") else { return XCTFail("expected pending") }
+
+        let limits = (min: 1350.0, max: 5777.0)
+        let floor = limits.min + FanWriter.stuckReleaseFraction * (limits.max - limits.min)
+        let target = try XCTUnwrap(FanKeyReader.rpm(from: smc.read("F1Tg")))
+        XCTAssertGreaterThanOrEqual(target, floor.rounded() - 1, "a stuck fan holds a cooling speed, never 0")
+        XCTAssertTrue(logs.contains(.warning, "never sits stopped"))
+
+        // The periodic retry keeps it there and finishes once the key accepts auto again.
+        smc.setFloat("F1Tg", 0, attributes: 0xd4)
+        _ = writer.retryPendingReleases()
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(FanKeyReader.rpm(from: smc.read("F1Tg"))), floor.rounded() - 1)
+        smc.behavior = nil
+        XCTAssertEqual(writer.retryPendingReleases(), [1: .released])
+        XCTAssertEqual(smc.byte("F1md"), 0)
+    }
+
     func testReleaseAllContinuesAfterAFailure() throws {
         let smc = MockSMC.appleSilicon()
         let (writer, _) = makeWriter(smc)

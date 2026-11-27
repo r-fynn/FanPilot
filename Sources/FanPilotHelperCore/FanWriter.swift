@@ -302,6 +302,7 @@ public final class FanWriter {
             let firstFailure = !record.releasePending
             record.releasePending = true
             owned[index] = record
+            holdSafeSpeedWhileStuck(info, record: record)
             // Logged loudly once; the 1 Hz retries stay quiet so a stuck key cannot flood the log.
             if firstFailure {
                 HelperLog.critical("fan \(index): cannot return to auto (\(failure)); will keep retrying")
@@ -330,6 +331,30 @@ public final class FanWriter {
             }
         }
         return .released
+    }
+
+    /// Share of the fan's range held while a release cannot stick (see `holdSafeSpeedWhileStuck`).
+    public static let stuckReleaseFraction = 0.6
+
+    /// A fan whose release is refused stays in manual mode at whatever target it had, which can be 0:
+    /// measured on an M4 Pro, a takeover racing macOS's idle fan-stop (mode 3) left fan 1 in manual
+    /// with target 0, every write to `F1Md` refused (SMC 0x82), and the fan stopped under load for
+    /// 35 minutes. Until auto sticks, keep such a fan at a cooling speed: the last applied target or
+    /// `stuckReleaseFraction` of its range, whichever is higher. Best effort; the retries continue.
+    private func holdSafeSpeedWhileStuck(_ info: FanInfo, record: HardwareOwnership) {
+        guard FanKeyReader.mode(smc: smc, fan: info) == 1, info.maxRPM > info.minRPM else { return }
+        let floor = info.minRPM + Self.stuckReleaseFraction * (info.maxRPM - info.minRPM)
+        let safe = min(max(record.appliedRPM ?? 0, floor), info.maxRPM).rounded()
+        if let key = SMCKeys.fan(info.index, .target), let value = try? smc.read(key),
+           let current = FanKeyReader.rpm(from: value), current >= safe - Self.readbackToleranceRPM {
+            return
+        }
+        do {
+            try writeTarget(info, rpm: safe)
+            HelperLog.warning("fan \(info.index): release pending; holding \(Int(safe)) RPM so it never sits stopped")
+        } catch {
+            HelperLog.critical("fan \(info.index): release pending and the safety target was refused too: \(error)")
+        }
     }
 
     @discardableResult
