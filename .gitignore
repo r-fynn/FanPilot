@@ -9,3 +9,5 @@ DerivedData/
 /build/
 dist/
 bench-results/
+.claude/worktrees/
+__pycache__/
