@@ -270,12 +270,34 @@ extension AppModel {
         }
         if !commands.isEmpty { client.apply(commands) }
 
+        updateTargetUnreachable(output: output, infos: infos, now: now)
+
         if output != lastOutput {
             let overridingBefore = isOverriding
             lastOutput = output
             notifyBoostChange(output: output)
             if overridingBefore != isOverriding { refreshStatusItem() }
         }
+    }
+
+    /// True once a Target fan has asked for the ceiling (`maxAutoPercent`, or 100 %) continuously for
+    /// over two minutes while the hottest sensor is still above the target.
+    private func updateTargetUnreachable(output: ControllerOutput, infos: [FanInfo], now: TimeInterval) {
+        let policy = settings.policy
+        let ceiling = min(max(policy.maxAutoPercent.isFinite ? policy.maxAutoPercent : 100, 40), 100)
+        let tooHot = (temps.emergencyTemperature ?? 0) > policy.targetTempC
+        let pinned = tooHot && output.directives.contains { directive in
+            guard directive.mode == .target, let goal = directive.goalRPM,
+                  let info = infos.first(where: { $0.index == directive.fanIndex }) else { return false }
+            return RPMMath.percent(forRPM: goal, limits: FanLimits(info)) >= ceiling - 0.5
+        }
+        if pinned {
+            if targetPinnedSince == nil { targetPinnedSince = now }
+        } else {
+            targetPinnedSince = nil
+        }
+        let unreachable = targetPinnedSince.map { now - $0 > 120 } ?? false
+        if unreachable != targetUnreachable { targetUnreachable = unreachable }
     }
 
     func policyDidChange(from old: Policy) {
@@ -407,6 +429,13 @@ extension AppModel {
     func updateFeedforward(_ change: (inout FeedforwardSettings) -> Void) {
         var policy = settings.policy
         change(&policy.feedforward)
+        settings.policy = policy
+    }
+
+    func setMaxAutoPercent(_ percent: Double) {
+        var policy = settings.policy
+        policy.maxAutoPercent = min(max(percent.rounded(), Policy.maxAutoPercentRange.lowerBound),
+                                    Policy.maxAutoPercentRange.upperBound)
         settings.policy = policy
     }
 

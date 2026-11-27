@@ -70,6 +70,11 @@ final class AppModel: ObservableObject {
     @Published var helper = HelperState()
     @Published var powerSource: PowerSource = .adapter
     @Published var lastOutput: ControllerOutput?
+    /// Target mode has held the fans at the automatic-speed ceiling for over two minutes and the
+    /// hottest sensor is still above the target (drives the hint under the Target stepper).
+    @Published var targetUnreachable = false
+    /// Since when (uptime) the Target fans have been at the ceiling while still too hot.
+    var targetPinnedSince: TimeInterval?
     /// Latest SoC power (refreshed at most every 0.8 s from the control tick); nil until a real sample exists.
     @Published var socPower: SoCPowerSample?
     @Published var diagnostics: DiagnosticsReport?

@@ -17,6 +17,8 @@ struct SmartCoolingView: View {
             feedforwardSection(policy.feedforward)
             Divider()
             targetSection(policy.target)
+            Divider()
+            ceilingSection(policy.maxAutoPercent)
         }
         .font(.system(size: 12))
     }
@@ -58,7 +60,7 @@ struct SmartCoolingView: View {
 
     private var batteryLive: String {
         guard let c = model.temps.battery else { return "Battery now: no battery sensor" }
-        let asking = model.lastOutput?.batteryPercent.map { ", asking \(Int($0.rounded())) %" } ?? ""
+        let asking = model.lastOutput?.batteryPercent.map { " \u{2192} fans +\(Int($0.rounded())) %" } ?? ""
         return "Battery now: \(Fmt.temperature(c, unit: model.temperatureUnit))\(asking)"
     }
 
@@ -113,7 +115,7 @@ struct SmartCoolingView: View {
     private var powerLive: String {
         if model.socReader == nil { return "SoC power is not available on this Mac." }
         guard let p = model.socPower else { return "SoC now: measuring\u{2026}" }
-        let asking = model.lastOutput?.feedforwardPercent.map { ", asking \(Int($0.rounded())) %" } ?? ""
+        let asking = model.lastOutput?.feedforwardPercent.map { " \u{2192} fans +\(Int($0.rounded())) %" } ?? ""
         return String(format: "SoC now: %.1f W (CPU %.1f, GPU %.1f, DRAM %.1f)", p.socW, p.cpuW, p.gpuW, p.dramW) + asking
     }
 
@@ -149,6 +151,18 @@ struct SmartCoolingView: View {
         }
     }
 
+    // MARK: Ceiling
+
+    private func ceilingSection(_ maxAuto: Double) -> some View {
+        row("Highest automatic fan speed") {
+            Stepper(value: Binding(get: { maxAuto }, set: { v in model.setMaxAutoPercent(v) }),
+                    in: Policy.maxAutoPercentRange, step: 5) {
+                Text("\(Int(maxAuto)) %").monospacedDigit()
+            }
+        }
+        .help("Caps Boost, Curve, Target and Smart Cooling. Emergencies still use full speed.")
+    }
+
     // MARK: Rows
 
     private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -168,7 +182,8 @@ struct SmartCoolingView: View {
     }
 }
 
-/// "Battery 17 % \u{00B7} Power 0 %": what the smart-cooling inputs ask for right now.
+/// "Battery 35.1 \u{00B0}C \u{2192} fans +3 % \u{00B7} Power rising \u{2192} fans +12 %": what the smart-cooling
+/// inputs ask of the fans right now, on top of the mode.
 struct SmartCoolingLine: View {
     @EnvironmentObject var model: AppModel
 
@@ -185,8 +200,13 @@ struct SmartCoolingLine: View {
         case .boost, .curve, .target: break
         default: return nil
         }
-        let parts = [model.lastOutput?.batteryPercent.map { "Battery \(Int($0.rounded())) %" },
-                     model.lastOutput?.feedforwardPercent.map { "Power \(Int($0.rounded())) %" }].compactMap { $0 }
+        var battery: String?
+        if let percent = model.lastOutput?.batteryPercent {
+            let temperature = model.temps.battery.map { "Battery \(Fmt.temperature($0, unit: model.temperatureUnit))" } ?? "Battery"
+            battery = "\(temperature) \u{2192} fans +\(Int(percent.rounded())) %"
+        }
+        let power = model.lastOutput?.feedforwardPercent.map { "Power rising \u{2192} fans +\(Int($0.rounded())) %" }
+        let parts = [battery, power].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " \u{00B7} ")
     }
 }

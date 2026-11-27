@@ -16,6 +16,17 @@ struct FanModeControl: View {
     var controlSize: ControlSize = .small
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            picker
+            if let mode = model.controlMode {
+                Text(Fmt.modeCaption(mode))
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var picker: some View {
         Picker("Fan mode", selection: selection) {
             ForEach(ControlMode.allCases, id: \.self) { mode in
                 Text(Fmt.segmentName(mode, usePercent: model.usePercent))
@@ -26,7 +37,7 @@ struct FanModeControl: View {
         .pickerStyle(.segmented)
         .labelsHidden()
         .controlSize(controlSize)
-        .help(model.canControlFans ? "Choose how the fans are controlled" : "Fan control needs the helper")
+        .help(model.canControlFans ? Fmt.allModesHelp(usePercent: model.usePercent) : "Fan control needs the helper")
     }
 
     private var selection: Binding<ControlMode?> {
@@ -41,13 +52,20 @@ struct TargetTempControl: View {
 
     var body: some View {
         if model.controlMode == .target {
-            Stepper(value: Binding(get: { model.settings.policy.targetTempC }, set: { model.setTargetTemp($0) }),
-                    in: Policy.targetTempRange, step: 1) {
-                Text("Hold at \(Fmt.temperature(model.settings.policy.targetTempC, unit: model.temperatureUnit))")
-                    .font(.system(size: 12)).monospacedDigit()
+            VStack(alignment: .leading, spacing: 2) {
+                Stepper(value: Binding(get: { model.settings.policy.targetTempC }, set: { model.setTargetTemp($0) }),
+                        in: Policy.targetTempRange, step: 1) {
+                    Text("Hold at \(Fmt.temperature(model.settings.policy.targetTempC, unit: model.temperatureUnit))")
+                        .font(.system(size: 12)).monospacedDigit()
+                }
+                .controlSize(.small)
+                .help("FanPilot keeps the hottest CPU, GPU or SoC sensor at this temperature with the least fan speed it needs")
+                if model.targetUnreachable {
+                    Text("Target not reachable under this load; consider a higher target.")
+                        .font(.system(size: 10)).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .controlSize(.small)
-            .help("FanPilot keeps the hottest CPU, GPU or SoC sensor at this temperature with the least fan speed it needs")
         }
     }
 }
