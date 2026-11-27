@@ -793,7 +793,7 @@ final class HelperEngineTests: XCTestCase {
         XCTAssertFalse(h.engine.failsafeStatus.active)
     }
 
-    func testAfterTheFailsafeTheClientTargetIsRestoredAndNobodyElsesFanIsHeld() {
+    func testAfterTheFailsafeClientFansStayAtMaximumUntilAFreshTarget() {
         let h = EngineHarness(config: longLeases())
         h.connect()
         h.send(.set(fan: 0, rpm: 2500, ttl: 100))
@@ -805,10 +805,40 @@ final class HelperEngineTests: XCTestCase {
         h.run(11)
 
         XCTAssertFalse(h.engine.failsafeStatus.active)
-        XCTAssertEqual(h.smc.float("F0Tg"), 2500, "back to what the client asked for")
+        XCTAssertEqual(h.smc.float("F0Tg"), 5349, "the stale 2500 RPM is not restored: maximum until the client speaks")
         XCTAssertEqual(h.smc.byte("F0md"), 1)
+        XCTAssertNil(h.engine.holdList.first { $0.fan == 0 }?.clientRPM)
         XCTAssertEqual(h.smc.byte("F1md"), 0, "the fan only the failsafe was holding returns to auto")
-        XCTAssertEqual(h.send(.heartbeat(ttl: nil)).reply.heartbeatOwned, [0])
+        XCTAssertEqual(h.send(.heartbeat(ttl: nil)).reply.heartbeatOwned, [0], "still the client's fan")
+        h.run(5)
+        XCTAssertEqual(h.smc.float("F0Tg"), 5349, "heartbeats alone do not bring it down")
+
+        // The client's ramp starts from maximum: its next target is taken as sent.
+        XCTAssertTrue(h.send(.set(fan: 0, rpm: 5000, ttl: 100)).reply.ok)
+        XCTAssertEqual(h.smc.float("F0Tg"), 5000)
+    }
+
+    func testWhileHoldingOneSummaryLineAMinute() {
+        let h = EngineHarness(config: longLeases())
+        h.connect()
+        h.send(.set(fan: 0, rpm: 2500, ttl: 120))
+        h.run(59)
+        XCTAssertFalse(logs.contains(.info, "holding:"))
+        h.run(2)
+        XCTAssertTrue(logs.contains(.info, "holding: fan 0 2500 RPM (connection 1)"))
+    }
+
+    func testAfterTheFailsafeAClientThatNeverSpeaksAgainLosesTheFanWithItsLease() {
+        let h = EngineHarness(config: longLeases())
+        h.connect()
+        h.send(.set(fan: 0, rpm: 2500, ttl: 30))
+        h.overheat(96)
+        h.hot.set(60)
+        h.run(11)
+        XCTAssertEqual(h.smc.float("F0Tg"), 5349)
+        h.run(25)
+        XCTAssertEqual(h.smc.byte("F0md"), 0, "lease lapsed: back to the system")
+        XCTAssertTrue(h.engine.holdList.isEmpty)
     }
 
     func testFailsafeKeepsFansWhenTheClientLeavesOrItsLeaseExpires() {

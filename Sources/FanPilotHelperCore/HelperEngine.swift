@@ -38,7 +38,8 @@ public final class HelperEngine {
     private struct Hold {
         /// Connection id of the client that controls the fan; nil if only the failsafe holds it.
         var owner: Int?
-        /// The client's last accepted (clamped) target; restored when the failsafe clears.
+        /// The client's last accepted (clamped) target. Not restored when the failsafe clears (the
+        /// fan stays at maximum until the client sends a fresh one), so it is dropped then.
         var clientRPM: Double?
         var leaseExpiry: TimeInterval?
         var since: TimeInterval
@@ -81,6 +82,7 @@ public final class HelperEngine {
     private var shuttingDown = false
     private var rediscoveryDue: TimeInterval?
     private var rediscoveryAttempts = 0
+    private var lastHoldSummaryAt: TimeInterval?
 
     /// - Parameters:
     ///   - failsafeTestC: lowers the failsafe trigger below the usual 85 C floor (never above the
@@ -552,6 +554,31 @@ public final class HelperEngine {
 
         // A hold without hardware ownership is a lie; drop it so heartbeats tell the truth.
         for fan in Array(holds.keys) where !writer.isOwned(fan) { holds[fan] = nil }
+
+        logHoldSummaryIfDue(now: now)
+    }
+
+    /// Small target changes are logged at debug level only (`FanWriter.logStepFraction`), so while
+    /// fans are held one line a minute records where they actually are.
+    public static let holdSummarySeconds: TimeInterval = 60
+
+    private func logHoldSummaryIfDue(now: TimeInterval) {
+        guard !holds.isEmpty else {
+            lastHoldSummaryAt = nil
+            return
+        }
+        guard let last = lastHoldSummaryAt else {
+            lastHoldSummaryAt = now      // the takeover itself was just logged
+            return
+        }
+        guard now - last >= Self.holdSummarySeconds else { return }
+        lastHoldSummaryAt = now
+        let parts = holds.keys.sorted().map { fan -> String in
+            let rpm = writer.ownership(of: fan)?.appliedRPM.map { "\(Int($0)) RPM" } ?? "no target"
+            let who = holds[fan]?.owner.map { "connection \($0)" } ?? "failsafe"
+            return "fan \(fan) \(rpm) (\(who))"
+        }
+        HelperLog.info("holding: " + parts.joined(separator: ", "))
     }
 
     // MARK: - Failsafe plumbing
@@ -569,7 +596,7 @@ public final class HelperEngine {
             recordError("failsafe: \(String(format: "%.1f", temp)) C, fans forced to maximum")
             forceMissingFansToMaximum(now: now)
         case .cleared:
-            HelperLog.warning("failsafe cleared (hot set below \(Int(failsafe.clearBelowC)) C for \(Int(FailsafeMonitor.clearHoldSeconds)) s)")
+            HelperLog.warning("failsafe cleared (hot set below \(Int(failsafe.clearBelowC)) C for \(Int(FailsafeMonitor.clearHoldSeconds)) s); client-held fans stay at maximum until their client sends a new target")
             restoreAfterFailsafe(now: now)
         case .enteredBlind:
             HelperLog.error("no hot-set temperature readable for \(Int(FailsafeMonitor.blindSeconds)) s: returning all fans to auto")
@@ -610,17 +637,19 @@ public final class HelperEngine {
         return applied >= limits.max
     }
 
-    /// The failsafe cleared: failsafe-only holds go back to auto, client holds go back to the
-    /// client's target.
+    /// The failsafe cleared: failsafe-only holds go back to auto; client holds STAY at maximum until
+    /// their client sends a fresh `set` (or its lease lapses, which releases them as usual).
+    ///
+    /// Restoring the client's pre-failsafe target instead dropped the fans from maximum to a speed
+    /// chosen for a cooler machine in one step; the temperature climbed straight back and the
+    /// failsafe limit-cycled (11 times in one afternoon on the M4 Pro). The client's controller
+    /// ramps down from maximum on its own terms, and it re-sends the moment it sees the failsafe
+    /// clear, so the extra time at maximum is about a second.
     private func restoreAfterFailsafe(now: TimeInterval) {
         for fan in holds.keys.sorted() {
             guard let hold = holds[fan] else { continue }
-            if hold.owner != nil, let rpm = hold.clientRPM {
-                do {
-                    try writer.takeover(fan: fan, rpm: rpm)
-                } catch {
-                    recordError("fan \(fan): could not restore the client target after the failsafe: \(error)")
-                }
+            if hold.owner != nil {
+                holds[fan]?.clientRPM = nil      // stale: the next `set` provides a fresh one
             } else {
                 holds[fan] = nil
                 writer.release(fan: fan, reason: "failsafe cleared")
