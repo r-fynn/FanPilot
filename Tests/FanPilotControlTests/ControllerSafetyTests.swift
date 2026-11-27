@@ -20,6 +20,7 @@ final class ControllerSafetyTests: XCTestCase {
         var p = policy(mode: .curve)
         p.curve = CurveSettings(source: source, points: [CurvePoint(tempC: 40, percent: 0), CurvePoint(tempC: 80, percent: 100)],
                                 emaAlpha: 1)
+        p.hold.onAdapter = false
         return p
     }
 
@@ -243,6 +244,7 @@ final class ControllerSafetyTests: XCTestCase {
 
         var ff = curvePolicy(source: .highestCPU)
         ff.feedforward = FeedforwardSettings(deadbandW: 3, maxPercent: 60)
+        ff.powerFloor.enabled = false
         var power = Harness(policy: ff, fans: TestFans.inputs(actual: 2000))
         power.powerW = 5
         for t in 0...10 { power.step(to: Double(t), temp: 35) }

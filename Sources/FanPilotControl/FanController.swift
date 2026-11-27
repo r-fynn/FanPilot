@@ -119,8 +119,10 @@ public struct ControllerOutput: Equatable, Sendable {
 ///   and release as the curve, 0% included.
 ///
 /// Boost, Curve and Target fans additionally follow the maximum of the mode's demand, the battery
-/// demand (`BatteryDemand`) and the power feedforward demand (`FeedforwardEngine`); with all of
-/// them nil the fan is eased to its minimum and released as usual. A released fan is taken over only
+/// demand (`BatteryDemand`), the power feedforward demand (`FeedforwardEngine`) and the power floor
+/// (`PowerFloorEngine`). With all of them nil the fan is held at `Policy.hold.floorPercent` on the
+/// power adapter, or on battery eased to its minimum and released as usual. A fan macOS has stopped
+/// at idle (`FanInput.idleStopped`) is left alone until macOS spins it, unless we already follow it. A released fan is taken over only
 /// once that demand has lasted `BoostSettings.engageDelaySeconds`.
 ///
 /// Wanting nothing is not the same as seeing nothing: when the mode's own input is gone (the curve's
@@ -187,6 +189,7 @@ public struct FanController: Sendable {
     private var curve = CurveEngine()
     private var target = TargetEngine()
     private var feedforward = FeedforwardEngine()
+    private var powerFloor = PowerFloorEngine()
     private var fanStates: [Int: FanState] = [:]
     private var blindSince: TimeInterval?
     private var emergencyActive = false
@@ -202,6 +205,7 @@ public struct FanController: Sendable {
         curve.reset()
         target.reset()
         feedforward.reset()
+        powerFloor.reset()
         fanStates.removeAll()
         blindSince = nil
         emergencyActive = false
@@ -298,11 +302,14 @@ public struct FanController: Sendable {
         let anyDemandDriven = !(boostFans.isEmpty && curveFans.isEmpty && targetFans.isEmpty)
         var batteryPercent: Double?
         var feedforwardPercent: Double?
+        var powerFloorPercent: Double?
         if anyDemandDriven && !sensorsLost {
             batteryPercent = BatteryDemand.percent(batteryC: temps.battery, settings: policy.battery)
             feedforwardPercent = feedforward.evaluate(powerW: powerW, settings: policy.feedforward, now: now)
+            powerFloorPercent = powerFloor.evaluate(powerW: powerW, settings: policy.powerFloor, now: now)
         } else {
             feedforward.reset()
+            powerFloor.reset()
         }
 
         let manualTargets = Self.manualTargets(policy: policy, inputs: inputs,
@@ -355,6 +362,12 @@ public struct FanController: Sendable {
                     state.follower.reset()
                     command = .auto
                     drivers[index] = .lost
+                } else if fan.idleStopped && !state.follower.isFollowing {
+                    // macOS has this fan stopped at idle; the helper would refuse it. Wait until
+                    // macOS spins it (even in an emergency). A fan we follow is never gated.
+                    state.follower.reset()
+                    command = .auto
+                    drivers[index] = .idleStopped
                 } else {
                     // The mode's own term, and whether its input is gone.
                     var term: (percent: Double, driver: DemandDriver)?
@@ -391,6 +404,9 @@ public struct FanController: Sendable {
                         if let f = feedforwardPercent, f > (best?.percent ?? -1) {
                             best = (f, .feedforward(watts: powerW ?? 0))
                         }
+                        if let p = powerFloorPercent, p > (best?.percent ?? -1) {
+                            best = (p, .powerFloor(watts: powerFloor.averageW ?? 0))
+                        }
                         if let best {
                             // Ceiling for automatic speed.
                             if best.percent > autoCap {
@@ -400,6 +416,10 @@ public struct FanController: Sendable {
                                 demand = best.percent
                                 driver = best.driver
                             }
+                        } else if policy.hold.normalized().onAdapter && powerSource == .adapter {
+                            // Nothing asks for the fan: keep it running at the floor on the adapter.
+                            demand = min(policy.hold.normalized().floorPercent, autoCap)
+                            driver = .hold
                         } else {
                             driver = .idle
                         }
@@ -408,7 +428,8 @@ public struct FanController: Sendable {
                     command = state.follower.update(
                         demandPercent: demand, limits: fan.limits,
                         startRPM: Self.takeoverStartRPM(state: state, fan: fan),
-                        parameters: parameters, now: now, snapUp: emergency)
+                        parameters: parameters, now: now, snapUp: emergency,
+                        skipEngageDelay: powerFloorPercent != nil && !lost)
                     goal = state.follower.goalRPM
                 }
             }
@@ -424,7 +445,7 @@ public struct FanController: Sendable {
                                 activeBoostRuleIDs: boostEvaluation.activeRuleIDs,
                                 curvePercent: curveFans.isEmpty ? nil : curveOutput.percent,
                                 batteryPercent: batteryPercent, feedforwardPercent: feedforwardPercent,
-                                drivers: drivers)
+                                powerFloorPercent: powerFloorPercent, drivers: drivers)
     }
 
     /// Emergency with hysteresis: on at `emergencyThresholdC`, off only below `emergencyExitC`.
