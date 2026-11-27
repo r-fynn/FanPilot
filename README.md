@@ -25,6 +25,8 @@
   <img src="docs/screenshots/banner.jpg" width="820" alt="FanPilot">
 </p>
 
+> This is a fork with extra sensors handling, Smart Cooling, SoC power readout and benchmark tooling: see [docs/FORK.md](docs/FORK.md).
+
 ---
 
 ## Why FanPilot

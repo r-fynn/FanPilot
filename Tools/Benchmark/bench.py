@@ -9,6 +9,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import signal
 import statistics
 import subprocess
@@ -23,9 +24,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CTL = str(REPO_ROOT / ".build" / "release" / "fanpilotctl")
 HOLD_MARGIN = 60  # seconds added to --hold so the hold outlives the phase
+MIN_FIXED_PCT = 30  # lower fixed levels would run minutes of full load with the fans near minimum
+FAN_GRACE = 6.0  # seconds after a hold starts before the fan state is checked against the config
+FAN_TOL_PCT = 3.0  # allowed difference between the target and the requested percentage
+MISMATCH_SAMPLES = 3  # consecutive bad samples before a config is aborted
+HELD_MSG = "Set FanPilot to System (or quit the app) before benchmarking"
 
 SAMPLE_FIELDS = ["t", "elapsed", "hotset", "highestCPU", "averageCPU", "gpu_max", "battery_max",
-                 "fan_rpm_mean", "fan_rpms", "fan_modes",
+                 "TCMb", "TVD0", "fan_rpm_mean", "fan_pct_mean", "fan_rpms", "fan_modes",
                  "soc", "cpu", "gpu", "ane", "dram", "system"]
 REQUEST_FIELDS = ["start", "end", "start_elapsed", "ok", "prompt_n", "prompt_tps", "predicted_n",
                   "predicted_tps", "error"]
@@ -67,15 +73,77 @@ def read_temps(ctl):
     def amax(area):
         v = [s["celsius"] for s in sensors if s.get("area") == area]
         return max(v) if v else None
+    bykey = {s.get("key"): s["celsius"] for s in sensors}
     return {"hotset": agg.get("failsafeHotSet"), "highestCPU": agg.get("highestCPU"),
-            "averageCPU": agg.get("averageCPU"), "gpu_max": amax("gpu"), "battery_max": amax("battery")}
+            "averageCPU": agg.get("averageCPU"), "gpu_max": amax("gpu"), "battery_max": amax("battery"),
+            "TCMb": bykey.get("TCMb"), "TVD0": bykey.get("TVD0")}
 
 
 def read_fans(ctl):
-    fans = ctl.json("list", "--json").get("fans", [])
-    rpms = [f["actualRPM"] for f in fans if isinstance(f.get("actualRPM"), (int, float))]
-    modes = [str(f.get("mode")) for f in fans]
-    return rpms, modes
+    return ctl.json("list", "--json").get("fans", [])
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def fan_pct(f, field="actualRPM"):
+    """Position of a fan reading inside its min..max range, in percent (None if unknown)."""
+    lo, hi, v = f.get("minRPM"), f.get("maxRPM"), f.get(field)
+    if not (_num(lo) and _num(hi) and _num(v)) or hi <= lo:
+        return None
+    return 100.0 * (v - lo) / (hi - lo)
+
+
+def fan_mismatch(cfg, fans):
+    """Why the fans do not match `cfg` ('auto' or a percentage string), or None if they do."""
+    if not fans:
+        return "no fan readings"
+    for f in fans:
+        mode = f.get("mode")
+        if cfg == "auto":
+            if mode != 0:
+                return f"fan {f.get('index')} is in mode {mode} (not auto) while config is auto: someone else holds the fans"
+            continue
+        if mode != 1:
+            return f"fan {f.get('index')} is in mode {mode} (not manual) while config is {cfg}%"
+        pct = fan_pct(f, "targetRPM")
+        if pct is not None and abs(pct - float(cfg)) > FAN_TOL_PCT:
+            return f"fan {f.get('index')} target is {pct:.0f}% of range, config asks {cfg}%: control was taken back"
+    return None
+
+
+def check_not_held(ctl):
+    """Refuse to run while any fan is held (by the FanPilot app or anything else)."""
+    try:
+        r = ctl.run("status")
+    except Exception as e:
+        raise SystemExit(f"could not run '{ctl.path} status': {e}")
+    if r.returncode != 0:
+        raise SystemExit(f"'fanpilotctl status' failed ({r.stderr.strip() or r.stdout.strip()}); is the helper installed?")
+    # table columns: #  Name  Min  Max  Now  Target  Mode  Held  Lease ("yes  30 s" when held)
+    held = [ln.strip() for ln in r.stdout.splitlines()
+            if re.match(r"^\s*\d+\s", ln) and re.search(r"\syes\s+\d+\s*s\s*$", ln)]
+    if held:
+        raise SystemExit(f"{HELD_MSG}: fans are currently held:\n  " + "\n  ".join(held))
+
+
+def start_holder(ctl, pct, seconds):
+    h = subprocess.Popen([ctl.path, "set", "all", f"{pct}%", "--hold", str(int(seconds))],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    time.sleep(1.5)
+    if h.poll() not in (None, 0):
+        raise RuntimeError(f"'set all {pct}%' exited early: {h.stderr.read().strip()}")
+    return h
+
+
+def stop_holder(h):
+    if h and h.poll() is None:
+        h.terminate()
+        try:
+            h.wait(5)
+        except subprocess.TimeoutExpired:
+            h.kill()
 
 
 class PowerReader(threading.Thread):
@@ -120,6 +188,27 @@ class Sampler(threading.Thread):
         super().__init__(daemon=True)
         self.ctl, self.interval, self.t0, self.power = ctl, interval, t0, power
         self.rows, self.stop_ev = [], threading.Event()
+        self.expect = None  # {"cfg", "holder", "since"}: what the fans must be doing
+        self.problem, self.bad = None, 0
+
+    def set_expect(self, cfg, holder):
+        self.bad, self.problem = 0, None
+        self.expect = {"cfg": cfg, "holder": holder, "since": time.time()}
+
+    def verify(self, fans):
+        e = self.expect
+        if not e or self.problem:
+            return
+        h = e["holder"]
+        if h is not None and h.poll() is not None:
+            self.problem = f"holder process exited (code {h.returncode}): lost control of the fans"
+            return
+        if time.time() < e["since"] + FAN_GRACE:
+            return
+        bad = fan_mismatch(e["cfg"], fans)
+        self.bad = self.bad + 1 if bad else 0
+        if bad and self.bad >= MISMATCH_SAMPLES:
+            self.problem = bad
 
     def run(self):
         while not self.stop_ev.is_set():
@@ -130,10 +219,13 @@ class Sampler(threading.Thread):
             except Exception as e:
                 log(f"sensor read failed: {e}")
             try:
-                rpms, modes = read_fans(self.ctl)
+                fans = read_fans(self.ctl)
+                rpms = [f["actualRPM"] for f in fans if _num(f.get("actualRPM"))]
                 row["fan_rpms"] = ";".join(f"{r:.0f}" for r in rpms)
                 row["fan_rpm_mean"] = statistics.fmean(rpms) if rpms else None
-                row["fan_modes"] = ";".join(modes)
+                row["fan_pct_mean"] = mean([fan_pct(f) for f in fans])
+                row["fan_modes"] = ";".join(str(f.get("mode")) for f in fans)
+                self.verify(fans)
             except Exception as e:
                 log(f"fan read failed: {e}")
             p = self.power.get() if self.power else None
@@ -177,10 +269,10 @@ def post_completion(url, model, prompt, n_predict, seed, timeout):
         return json.loads(r.read())
 
 
-def run_load(args, t0, deadline):
+def run_load(args, t0, deadline, stop=None):
     prompt = build_prompt()
     reqs, fails = [], 0
-    while time.time() < deadline:
+    while time.time() < deadline and not (stop and stop()):
         start = time.time()
         rec = {"start": round(start, 3), "start_elapsed": round(start - t0, 3), "ok": 0}
         try:
@@ -224,38 +316,32 @@ def cooldown(ctl, args):
 
 
 def run_config(ctl, args, cfg):
+    """Returns (start_temp, sampler, requests, t0, problem); problem is None for a valid run."""
     holder = power = sampler = None
     try:
         log(f"=== config {cfg}: cooldown")
         start_temp = cooldown(ctl, args)
         log(f"start hot set: {start_temp}")
         if cfg != "auto":
-            hold = int(args.duration + HOLD_MARGIN)
-            holder = subprocess.Popen([ctl.path, "set", "all", f"{cfg}%", "--hold", str(hold)],
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            time.sleep(1.5)
-            if holder.poll() not in (None, 0):
-                raise RuntimeError(f"'set all {cfg}%' exited early: {holder.stderr.read().strip()}")
+            holder = start_holder(ctl, cfg, args.duration + HOLD_MARGIN)
         power = PowerReader(ctl, args.sample_interval)
         power.start()
         t0 = time.time()
         sampler = Sampler(ctl, args.sample_interval, t0, power)
+        sampler.set_expect(cfg, holder)
         sampler.start()
         log(f"=== config {cfg}: load for {args.duration:.0f}s")
-        reqs = run_load(args, t0, t0 + args.duration)
-        return start_temp, sampler, reqs, t0
+        reqs = run_load(args, t0, t0 + args.duration, stop=lambda: sampler.problem)
+        if sampler.problem:
+            log(f"config {cfg} INVALID: {sampler.problem}")
+        return start_temp, sampler, reqs, t0, sampler.problem
     finally:
         if sampler:
             sampler.stop_ev.set()
             sampler.join(10)
         if power:
             power.stop()
-        if holder and holder.poll() is None:
-            holder.terminate()
-            try:
-                holder.wait(5)
-            except subprocess.TimeoutExpired:
-                holder.kill()
+        stop_holder(holder)
         ctl.auto()
 
 
@@ -304,7 +390,13 @@ def summarize_config(start_temp, rows, reqs, t0, args):
     for key, col in (("hotset", "hotset"), ("gpu", "gpu_max"), ("cpu", "highestCPU"), ("battery", "battery_max")):
         vals = [r.get(col) for r in eqrows]
         s[f"{key}_mean"], s[f"{key}_max"] = mean(vals), mx(vals)
+    for key in ("TCMb", "TVD0"):
+        vals = [r.get(key) for r in eqrows]
+        s[f"{key}_mean"], s[f"{key}_max"] = mean(vals), mx(vals)
+    s["hotset_ge100"] = sum(1 for r in eqrows if (r.get("hotset") or 0) >= 100)
+    s["eq_samples"] = len(eqrows)
     s["fan_rpm_mean"] = mean([r.get("fan_rpm_mean") for r in eqrows])
+    s["fan_pct_mean"] = mean([r.get("fan_pct_mean") for r in eqrows])
     s["soc_w_mean"] = mean([r.get("soc") for r in eqrows])
     s["system_w_mean"] = mean([r.get("system") for r in eqrows])
     # tokens per joule: gen tokens of requests inside the window / (mean SoC W * window length)
@@ -318,32 +410,72 @@ def fmt(v, nd=1):
     return "-" if v is None else f"{v:.{nd}f}"
 
 
+def compute_verdict(results):
+    """Lowest fixed fan level whose equilibrium gen t/s is within 2 % / 5 % of the best valid config."""
+    valid = {c: s for c, s in results.items() if s.get("valid", True) and s.get("eq_gen_tps")}
+    v = {"best_config": None, "best_gen_tps": None, "within_2pct": None, "within_5pct": None,
+         "auto_fan_pct_mean": None, "auto_valid": "auto" in valid}
+    if "auto" in valid:
+        v["auto_fan_pct_mean"] = valid["auto"].get("fan_pct_mean")
+    if not valid:
+        return v
+    best = max(valid, key=lambda c: valid[c]["eq_gen_tps"])
+    v["best_config"], v["best_gen_tps"] = best, valid[best]["eq_gen_tps"]
+    for tol in (2, 5):
+        ok = [c for c in valid if valid[c]["eq_gen_tps"] >= v["best_gen_tps"] * (1 - tol / 100.0)]
+        fixed = sorted(int(c) for c in ok if c != "auto")
+        v[f"within_{tol}pct"] = str(fixed[0]) if fixed else ("auto" if ok else None)
+    return v
+
+
 def write_summary(outdir, results, args):
-    base = results.get("auto", {}).get("eq_gen_tps")
+    base = results.get("auto", {}).get("eq_gen_tps") if results.get("auto", {}).get("valid", True) else None
     for s in results.values():
         s["eq_gen_vs_auto_pct"] = (100.0 * s["eq_gen_tps"] / base) if base and s.get("eq_gen_tps") else None
+    verdict = compute_verdict(results)
     meta = {"model": args.model, "url": args.url, "duration": args.duration, "n_predict": args.n_predict,
             "cold_window": args.cold_window, "eq_window": args.eq_window}
-    (outdir / "summary.json").write_text(json.dumps({"meta": meta, "configs": results}, indent=2))
+    (outdir / "summary.json").write_text(json.dumps({"meta": meta, "configs": results, "verdict": verdict}, indent=2))
     cols = [("start C", "start_temp", 1), ("cold gen t/s", "cold_gen_tps", 2),
             ("cold prompt t/s", "cold_prompt_tps", 1),
             ("eq gen t/s", "eq_gen_tps", 2), ("eq prompt t/s", "eq_prompt_tps", 1),
             ("eq gen vs auto %", "eq_gen_vs_auto_pct", 1),
-            ("hotset mean", "hotset_mean", 1), ("hotset max", "hotset_max", 1),
+            ("hotset mean", "hotset_mean", 1), ("hotset max", "hotset_max", 1), ("hotset>=100 samples", "hotset_ge100", 0),
+            ("TCMb mean", "TCMb_mean", 1), ("TCMb max", "TCMb_max", 1),
+            ("TVD0 mean", "TVD0_mean", 1), ("TVD0 max", "TVD0_max", 1),
             ("GPU mean", "gpu_mean", 1), ("GPU max", "gpu_max", 1),
             ("CPU mean", "cpu_mean", 1), ("CPU max", "cpu_max", 1),
             ("batt mean", "battery_mean", 1), ("batt max", "battery_max", 1),
-            ("fan RPM", "fan_rpm_mean", 0), ("SoC W", "soc_w_mean", 1), ("system W", "system_w_mean", 1),
+            ("fan %", "fan_pct_mean", 0), ("fan RPM", "fan_rpm_mean", 0),
+            ("SoC W", "soc_w_mean", 1), ("system W", "system_w_mean", 1),
             ("tok/J", "tokens_per_joule", 3)]
     lines = ["# FanPilot benchmark summary", "",
              f"Model `{args.model}`, load {args.duration:.0f}s per config, n_predict {args.n_predict}. "
              f"Cold = first {args.cold_window:.0f}s; equilibrium = last {args.eq_window:.0f}s "
-             f"(temperatures, RPM and power are means/max over the equilibrium window).", "",
+             f"(temperatures, RPM and power are means/max over the equilibrium window; "
+             f"`fan %` is the mean position in the min..max RPM range).", "",
              "| config | " + " | ".join(c[0] for c in cols) + " |",
              "|---|" + "---|" * len(cols)]
     for cfg, s in results.items():
-        lines.append(f"| {cfg} | " + " | ".join(fmt(s.get(k), nd) for _, k, nd in cols) + " |")
+        label = cfg if s.get("valid", True) else f"{cfg} INVALID"
+        lines.append(f"| {label} | " + " | ".join(fmt(s.get(k), nd) for _, k, nd in cols) + " |")
+    bad = [(c, s.get("invalid_reason")) for c, s in results.items() if not s.get("valid", True)]
+    if bad:
+        lines += ["", "Invalid configs (excluded from the verdict):"] + [f"- {c}: {r}" for c, r in bad]
+    lines += ["", "## Verdict", ""]
+    if verdict["best_config"] is None:
+        lines.append("No valid config with throughput data.")
+    else:
+        lines += [f"- Best equilibrium generation speed: `{verdict['best_config']}` at {verdict['best_gen_tps']:.2f} t/s.",
+                  f"- Lowest fan level within 2 % of the best: {_lvl(verdict['within_2pct'])}",
+                  f"- Lowest fan level within 5 % of the best: {_lvl(verdict['within_5pct'])}"]
+    if verdict["auto_fan_pct_mean"] is not None:
+        lines.append(f"- `auto` mean fan level for comparison: {verdict['auto_fan_pct_mean']:.0f} %.")
     (outdir / "summary.md").write_text("\n".join(lines) + "\n")
+
+
+def _lvl(x):
+    return "n/a" if x is None else ("`auto` only (no fixed level qualifies)" if x == "auto" else f"{x} %")
 
 
 # ---------------------------------------------------------------- main flow
@@ -354,10 +486,11 @@ def parse_configs(text):
         c = c.strip().lower().rstrip("%")
         if c == "auto":
             out.append("auto")
-        elif c.isdigit() and 0 <= int(c) <= 100:
+        elif c.isdigit() and MIN_FIXED_PCT <= int(c) <= 100:
             out.append(str(int(c)))
         else:
-            raise SystemExit(f"bad config '{c}' (use auto or 0-100)")
+            raise SystemExit(f"bad config '{c}' (use auto or {MIN_FIXED_PCT}-100; lower fixed levels are refused "
+                             f"because minutes of full load at minimum fan speed are not safe)")
     return out
 
 
@@ -384,6 +517,7 @@ def print_plan(args, configs):
 def run_all(args):
     configs = parse_configs(args.configs)
     ctl = Ctl(args.ctl)
+    check_not_held(ctl)
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)
 
@@ -394,12 +528,15 @@ def run_all(args):
     results = {}
     try:
         for cfg in configs:
-            start_temp, sampler, reqs, t0 = run_config(ctl, args, cfg)
+            start_temp, sampler, reqs, t0, problem = run_config(ctl, args, cfg)
             write_csv(outdir / f"samples-{cfg}.csv", SAMPLE_FIELDS, sampler.rows)
             write_csv(outdir / f"requests-{cfg}.csv", REQUEST_FIELDS, reqs)
             results[cfg] = summarize_config(start_temp, sampler.rows, reqs, t0, args)
+            results[cfg]["valid"] = problem is None
+            results[cfg]["invalid_reason"] = problem
             write_summary(outdir, results, args)
-            log(f"config {cfg} done: eq gen {fmt(results[cfg]['eq_gen_tps'], 2)} t/s")
+            log(f"config {cfg} done: eq gen {fmt(results[cfg]['eq_gen_tps'], 2)} t/s"
+                + ("" if problem is None else " (INVALID)"))
     except KeyboardInterrupt:
         log("interrupted; fans restored to auto")
     finally:
@@ -410,15 +547,148 @@ def run_all(args):
     return results
 
 
+# ---------------------------------------------------------------- calibration
+
+CAL_FIELDS = ["level", "valid", "note", "settle_s", "soc_w", "temp_max_c", "cpu_c", "gpu_c", "hotset_c",
+              "fan_rpm", "fan_pct"]
+
+
+def filtered_max(row):
+    v = [row.get("highestCPU"), row.get("gpu_max")]
+    v = [x for x in v if x is not None]
+    return max(v) if v else None
+
+
+def is_steady(rows, now, window, tol):
+    """True when the filtered max temperature changed by less than `tol` C over the last `window` seconds."""
+    w = [(r["t"], filtered_max(r)) for r in rows if r["t"] >= now - window and filtered_max(r) is not None]
+    if len(w) < 3 or w[-1][0] - w[0][0] < window * 0.6:
+        return False
+    k = max(1, len(w) // 6)
+    return abs(statistics.fmean(x for _, x in w[-k:]) - statistics.fmean(x for _, x in w[:k])) < tol
+
+
+def calibrate_row(level, rows, now, window, settle, valid, note):
+    w = [r for r in rows if r["t"] >= now - window]
+    return {"level": int(level), "valid": int(valid), "note": note, "settle_s": round(settle),
+            "soc_w": mean([r.get("soc") for r in w]), "temp_max_c": mean([filtered_max(r) for r in w]),
+            "cpu_c": mean([r.get("highestCPU") for r in w]), "gpu_c": mean([r.get("gpu_max") for r in w]),
+            "hotset_c": mean([r.get("hotset") for r in w]), "fan_rpm": mean([r.get("fan_rpm_mean") for r in w]),
+            "fan_pct": mean([r.get("fan_pct_mean") for r in w])}
+
+
+def write_calibration(outdir, table, args):
+    write_csv(outdir / "calibration.csv", CAL_FIELDS, table)
+    cols = [("fan %", "level", 0), ("steady SoC W", "soc_w", 1), ("temp max C", "temp_max_c", 1), ("CPU C", "cpu_c", 1),
+            ("GPU C", "gpu_c", 1), ("hot set C", "hotset_c", 1), ("fan RPM", "fan_rpm", 0), ("settle s", "settle_s", 0)]
+    lines = ["# FanPilot fan calibration", "",
+             f"Steady load ({args.model}), each level held until the filtered temperature max (highest CPU, GPU max) "
+             f"changed by < {args.cal_tol:g} C over {args.cal_window:.0f}s, at most {args.cal_max:.0f}s. "
+             "Values are means over the last window; `note` says whether the level settled.", "",
+             "| " + " | ".join(c[0] for c in cols) + " | note |", "|" + "---|" * (len(cols) + 1)]
+    for r in table:
+        lines.append("| " + " | ".join(fmt(r.get(k), nd) for _, k, nd in cols) + f" | {r['note']} |")
+    (outdir / "calibration.md").write_text("\n".join(lines) + "\n")
+
+
+def parse_levels(text):
+    out = []
+    for c in text.split(","):
+        c = c.strip().rstrip("%")
+        if not (c.isdigit() and MIN_FIXED_PCT <= int(c) <= 100):
+            raise SystemExit(f"bad calibration level '{c}' (use {MIN_FIXED_PCT}-100)")
+        out.append(str(int(c)))
+    return out
+
+
+def run_calibrate(args):
+    levels = parse_levels(args.cal_levels)
+    ctl = Ctl(args.ctl)
+    check_not_held(ctl)
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    def on_signal(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+    signal.signal(signal.SIGTERM, on_signal)
+
+    table, holder, power, sampler, load = [], None, None, None, None
+    stop_ev, reqs, load_err = threading.Event(), [], []
+    t0 = time.time()
+
+    def load_main():
+        try:
+            reqs.extend(run_load(args, t0, t0 + 24 * 3600, stop=stop_ev.is_set))
+        except Exception as e:
+            load_err.append(str(e))
+    try:
+        ctl.auto()
+        power = PowerReader(ctl, args.sample_interval)
+        power.start()
+        sampler = Sampler(ctl, args.sample_interval, t0, power)
+        sampler.start()
+        load = threading.Thread(target=load_main, daemon=True)
+        load.start()
+        for lvl in levels:
+            stop_holder(holder)
+            holder = start_holder(ctl, lvl, args.cal_max + HOLD_MARGIN)
+            sampler.set_expect(lvl, holder)
+            began = time.time()
+            log(f"=== calibrate {lvl}%: waiting for steady temperature (max {args.cal_max:.0f}s)")
+            valid, note = True, "settled"
+            while True:
+                time.sleep(min(1.0, args.sample_interval))
+                now = time.time()
+                if sampler.problem:
+                    valid, note = False, f"INVALID: {sampler.problem}"
+                    break
+                if load_err:
+                    raise RuntimeError(load_err[0])
+                if now - began >= args.cal_max:
+                    note = "max time reached, not settled"
+                    break
+                if now - began >= args.cal_window and is_steady(sampler.rows, now, args.cal_window, args.cal_tol):
+                    break
+            row = calibrate_row(lvl, sampler.rows, time.time(), args.cal_window, time.time() - began, valid, note)
+            table.append(row)
+            log(f"{lvl}%: {fmt(row['soc_w'])} W, {fmt(row['temp_max_c'])} C, {fmt(row['fan_rpm'], 0)} RPM ({note})")
+            write_calibration(outdir, table, args)
+    except KeyboardInterrupt:
+        log("interrupted; fans restored to auto")
+    finally:
+        stop_ev.set()
+        if sampler:
+            sampler.stop_ev.set()
+            sampler.join(10)
+        if power:
+            power.stop()
+        stop_holder(holder)
+        ctl.auto()
+        if load:
+            load.join(30)
+        if sampler:
+            write_csv(outdir / "samples-calibrate.csv", SAMPLE_FIELDS, sampler.rows)
+        write_csv(outdir / "requests-calibrate.csv", REQUEST_FIELDS, reqs)
+        if table:
+            write_calibration(outdir, table, args)
+    log(f"results in {outdir}")
+    return table
+
+
 # ---------------------------------------------------------------- self-test
 
 FAKE_CTL = r'''#!{py}
 import json, os, sys, time, random, signal
-state = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mode")
+d = os.path.dirname(os.path.abspath(__file__))
+state = os.path.join(d, "mode")
+def flag(n): return os.path.exists(os.path.join(d, n))
 def setmode(m): open(state, "w").write(m)
 def getmode():
     try: return open(state).read()
     except OSError: return "auto"
+def target():
+    try: return float(open(os.path.join(d, "target")).read())
+    except OSError: return 2000.0
 a = sys.argv[1:]
 if a[:1] == ["sensors"]:
     hot = 60 if getmode() == "auto" else 55
@@ -426,12 +696,23 @@ if a[:1] == ["sensors"]:
         "highest": hot, "highestCPU": hot-2}}, "sensors": [
         {{"key": "Tp01", "id": "a", "name": "CPU 1", "area": "cpu", "celsius": hot-2, "valid": True}},
         {{"key": "Tg01", "id": "b", "name": "GPU 1", "area": "gpu", "celsius": hot-4, "valid": True}},
+        {{"key": "TCMb", "id": "e", "name": "x", "area": "other", "celsius": hot+30, "valid": True}},
+        {{"key": "TVD0", "id": "f", "name": "y", "area": "other", "celsius": hot+20, "valid": True}},
         {{"key": "TB0T", "id": "c", "name": "Battery", "area": "battery", "celsius": 30.5, "valid": True}},
         {{"key": "Tx", "id": "d", "name": "Dead", "area": "gpu", "celsius": None, "valid": False}}]}}))
 elif a[:1] == ["list"]:
     rpm = 2300 if getmode() == "auto" else 4000
-    print(json.dumps({{"fans": [{{"index": i, "actualRPM": rpm + 10*i, "mode": 0 if getmode() == "auto" else 1}}
+    print(json.dumps({{"fans": [{{"index": i, "actualRPM": rpm + 10*i, "minRPM": 2000, "maxRPM": 6000,
+                                 "targetRPM": target(), "mode": 0 if getmode() == "auto" else 1}}
                                 for i in range(2)], "monitorOnly": False}}))
+elif a[:1] == ["status"]:
+    held = flag("held_by_app")
+    print("FanPilot helper 1.0 (protocol 1)")
+    print("#    Name         Min   Max   Now    Target Mode    Held   Lease ")
+    for i, n in enumerate(("Left Fan", "Right Fan")):
+        print("%-4d %-12s 2000  6000  2300   2000   %-7s %-6s %s" % (i, n, "manual" if held else "auto",
+              "yes" if held else "no", "25 s" if held else "-"))
+    print("\nFailsafe: inactive (trips at 100 C)")
 elif a[:1] == ["power"]:
     iv = float(a[a.index("--interval")+1]) if "--interval" in a else 1.0
     while True:
@@ -440,10 +721,14 @@ elif a[:1] == ["power"]:
         time.sleep(iv)
 elif a[:2] == ["set", "all"]:
     setmode("fixed")
+    open(os.path.join(d, "target"), "w").write(str(2000 + 4000 * float(a[2].rstrip("%")) / 100))
     signal.signal(signal.SIGTERM, lambda *x: (setmode("auto"), sys.exit(0)))
+    if flag("lose_control"):
+        time.sleep(2); setmode("auto"); sys.exit(1)
     time.sleep(float(a[a.index("--hold")+1])); setmode("auto")
 elif a[:2] == ["auto", "all"]:
     setmode("auto")
+    open(os.path.join(d, "target"), "w").write("2000")
 else:
     sys.exit(2)
 '''
@@ -470,6 +755,8 @@ def self_test():
             self.end_headers()
             self.wfile.write(out)
 
+    global FAN_GRACE
+    FAN_GRACE = 1.0
     srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -503,6 +790,73 @@ def self_test():
         assert "| auto |" in md and "| 50 |" in md
         assert all(b["model"] == "mock" and b["cache_prompt"] is False and b["temperature"] == 0 for b in seen)
         assert (Path(td) / "mode").read_text() == "auto", "auto must be restored"
+        assert all(s["valid"] for s in sj.values()) and "## Verdict" in md and "TCMb max" in md
+        assert abs(sj["50"]["TCMb_max"] - 85) < 1e-6 and sj["50"]["hotset_ge100"] == 0, sj["50"]
+        assert sj["auto"]["fan_pct_mean"] is not None
+        base = ["--model", "mock", "--url", f"http://127.0.0.1:{srv.server_address[1]}", "--ctl", str(ctl),
+                "--duration", "6", "--cooldown-max", "3", "--sample-interval", "0.5", "--cold-window", "2",
+                "--eq-window", "3", "--n-predict", "16", "--yes"]
+
+        # refusal while the app holds the fans
+        (Path(td) / "held_by_app").write_text("1")
+        try:
+            run_all(parse_args(base + ["--configs", "auto", "--out", str(Path(td) / "o2")]))
+            raise AssertionError("expected refusal while fans are held")
+        except SystemExit as e:
+            assert HELD_MSG in str(e), e
+        try:
+            run_calibrate(parse_args(base + ["--calibrate", "--out", str(Path(td) / "o2")]))
+            raise AssertionError("expected calibrate refusal while fans are held")
+        except SystemExit as e:
+            assert HELD_MSG in str(e), e
+        (Path(td) / "held_by_app").unlink()
+
+        # minimum fixed percentage
+        for bad in ("0", "29", "auto,10"):
+            try:
+                parse_configs(bad)
+                raise AssertionError(f"{bad} should be rejected")
+            except SystemExit:
+                pass
+        assert parse_configs("auto,30,100") == ["auto", "30", "100"]
+
+        # lost control: the holder exits mid-config; that config is invalid, the next one still runs
+        (Path(td) / "lose_control").write_text("1")
+        o3 = Path(td) / "o3"
+        res = run_all(parse_args(base + ["--configs", "60,auto", "--out", str(o3)]))
+        (Path(td) / "lose_control").unlink()
+        assert res["60"]["valid"] is False and "lost control" in res["60"]["invalid_reason"], res["60"]
+        assert res["auto"]["valid"] is True
+        assert (Path(td) / "mode").read_text() == "auto"
+        md3 = (o3 / "summary.md").read_text()
+        assert "60 INVALID" in md3 and "Invalid configs" in md3
+        assert json.loads((o3 / "summary.json").read_text())["verdict"]["best_config"] == "auto"
+
+        # fan state that does not match the config (target far from the request) is also caught
+        assert fan_mismatch("50", [{"index": 0, "mode": 1, "minRPM": 2000, "maxRPM": 6000, "targetRPM": 4000}]) is None
+        assert fan_mismatch("50", [{"index": 0, "mode": 1, "minRPM": 2000, "maxRPM": 6000, "targetRPM": 2000}])
+        assert fan_mismatch("auto", [{"index": 0, "mode": 1}]) and fan_mismatch("50", [{"index": 0, "mode": 0}])
+
+        # verdict computation
+        def r(tps, pct=None, valid=True):
+            return {"eq_gen_tps": tps, "fan_pct_mean": pct, "valid": valid}
+        v = compute_verdict({"auto": r(40.0, 63), "45": r(38.9, 45), "55": r(39.4, 55), "65": r(40.5, 65),
+                             "75": r(40.6, 75), "100": r(40.8, 100), "30": r(45.0, 30, valid=False)})
+        assert v["best_config"] == "100" and v["within_2pct"] == "65" and v["within_5pct"] == "45", v
+        assert v["auto_fan_pct_mean"] == 63
+        v = compute_verdict({"auto": r(50.0, 60), "50": r(40.0, 50)})
+        assert v["within_2pct"] == "auto" and v["within_5pct"] == "auto"
+        assert compute_verdict({})["best_config"] is None
+
+        # calibrate against the fake
+        o4 = Path(td) / "o4"
+        table = run_calibrate(parse_args(base + ["--calibrate", "--cal-levels", "40,70", "--cal-window", "3",
+                                                 "--cal-max", "10", "--out", str(o4)]))
+        assert [t["level"] for t in table] == [40, 70] and all(t["valid"] for t in table), table
+        assert all(t["soc_w"] > 19 and t["temp_max_c"] and t["fan_rpm"] for t in table), table
+        assert all(t["note"] == "settled" for t in table), table
+        assert (o4 / "calibration.csv").exists() and "| 70 |" in (o4 / "calibration.md").read_text()
+        assert (Path(td) / "mode").read_text() == "auto"
     srv.shutdown()
     print("SELF-TEST PASSED")
 
@@ -515,7 +869,8 @@ def parse_args(argv=None):
     p.add_argument("--model", help="model name as known to llama-server (required for runs)")
     p.add_argument("--list-models", action="store_true", help="GET /v1/models and exit")
     p.add_argument("--ctl", default=DEFAULT_CTL, help="path to fanpilotctl")
-    p.add_argument("--configs", default="auto,50,75,100")
+    p.add_argument("--configs", default="auto,45,55,65,75,100",
+                   help=f"auto or fixed percentages {MIN_FIXED_PCT}-100, comma separated")
     p.add_argument("--duration", type=float, default=480, help="load seconds per config")
     p.add_argument("--start-temp", type=float, default=70, help="cool down to this failsafe hot-set C")
     p.add_argument("--cooldown-max", type=float, default=300)
@@ -526,10 +881,24 @@ def parse_args(argv=None):
     p.add_argument("--cold-window", type=float, default=120)
     p.add_argument("--eq-window", type=float, default=180)
     p.add_argument("--out", default=str(REPO_ROOT / "bench-results" / datetime.now().strftime("%Y%m%d-%H%M%S")))
+    p.add_argument("--calibrate", action="store_true",
+                   help="calibration mode: steady load, step fixed fan levels, record steady temperature per level")
+    p.add_argument("--cal-levels", default="40,55,70,85,100")
+    p.add_argument("--cal-window", type=float, default=60, help="seconds the temperature must stay within --cal-tol")
+    p.add_argument("--cal-tol", type=float, default=0.5, help="C of allowed temperature change over the window")
+    p.add_argument("--cal-max", type=float, default=360, help="max seconds per calibration level")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--yes", action="store_true", help="skip confirmation")
     return p.parse_args(argv)
+
+
+def confirm(args):
+    if not args.yes:
+        if not sys.stdin.isatty() or input("Proceed? [y/N] ").strip().lower() not in ("y", "yes"):
+            raise SystemExit("aborted (pass --yes to skip the prompt)")
+    if not os.access(args.ctl, os.X_OK):
+        raise SystemExit(f"fanpilotctl not found/executable at {args.ctl}")
 
 
 def main():
@@ -543,17 +912,27 @@ def main():
         return
     if not args.model:
         raise SystemExit("--model is required (use --list-models to see names)")
+    if args.calibrate:
+        levels = parse_levels(args.cal_levels)
+        n = len(levels)
+        print(f"Calibration plan: model={args.model} url={args.url} ctl={args.ctl}")
+        print(f"  steady load, fixed levels {','.join(levels)}%, each until the filtered temperature max changes "
+              f"< {args.cal_tol:g} C over {args.cal_window:.0f}s (max {args.cal_max:.0f}s)")
+        print(f"Estimated wall time: {fmt_dur(n * (args.cal_window + 5))} (settles at once) to "
+              f"{fmt_dur(n * args.cal_max)} (never settles)")
+        print(f"Output: {args.out}")
+        if args.dry_run:
+            return
+        confirm(args)
+        run_calibrate(args)
+        return
     configs = parse_configs(args.configs)
     if args.eq_window > args.duration or args.cold_window > args.duration:
         raise SystemExit("--duration must be at least as long as the cold and equilibrium windows")
     print_plan(args, configs)
     if args.dry_run:
         return
-    if not args.yes:
-        if not sys.stdin.isatty() or input("Proceed? [y/N] ").strip().lower() not in ("y", "yes"):
-            raise SystemExit("aborted (pass --yes to skip the prompt)")
-    if not os.access(args.ctl, os.X_OK):
-        raise SystemExit(f"fanpilotctl not found/executable at {args.ctl}")
+    confirm(args)
     run_all(args)
 
 
