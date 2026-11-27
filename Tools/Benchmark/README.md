@@ -55,3 +55,10 @@ Differences of a few percent are within run-to-run noise; repeat before concludi
 - The fixed-speed hold is a background `set --hold` process terminated when the phase ends, and its hold is 60 s longer than the phase so it cannot lapse mid-load.
 - The helper's thermal failsafe still applies at all times.
 - Requests go only to `--url`; nothing is sent in `--dry-run`, and `--list-models` is the only call made when you ask for it.
+
+## Shared heat limits
+The benchmark follows the machine-wide limits in `~/.config/llm-stack/thermal.json`
+(`{"target_celsius": 90, "ceiling_celsius": 100}` by default; see `docs/thermal-envelope.md`):
+a config starts only once the hot set is at or below `min(--start-temp, target)`, and a config is
+aborted and marked INVALID ("thermal ceiling") when the hot set stays at or above `ceiling` for 120 s.
+The file is re-read on every sample, so edits apply to a running benchmark.

@@ -28,6 +28,21 @@ MIN_FIXED_PCT = 30  # lower fixed levels would run minutes of full load with the
 FAN_GRACE = 6.0  # seconds after a hold starts before the fan state is checked against the config
 FAN_TOL_PCT = 3.0  # allowed difference between the target and the requested percentage
 MISMATCH_SAMPLES = 3  # consecutive bad samples before a config is aborted
+# Shared heat limits for heavy jobs on this Mac (owned by llm-stack, see docs/thermal-envelope.md):
+# target = where jobs back off, ceiling = abort clock. Re-read on every sample so edits apply live.
+THERMAL_FILE = Path.home() / ".config/llm-stack/thermal.json"
+THERMAL_DEFAULTS = (90.0, 100.0)
+CEILING_ABORT_S = 120.0  # at or above the ceiling this long aborts the config
+
+
+def thermal_limits(path=None):
+    """(target, ceiling) in C from the shared file, falling back to the defaults on any problem."""
+    try:
+        d = json.loads(Path(path or THERMAL_FILE).read_text())
+        t, c = float(d["target_celsius"]), float(d["ceiling_celsius"])
+        return (t, c) if 40 <= t < c <= 120 else THERMAL_DEFAULTS
+    except Exception:
+        return THERMAL_DEFAULTS
 HELD_MSG = "Set FanPilot to System (or quit the app) before benchmarking"
 
 SAMPLE_FIELDS = ["t", "elapsed", "hotset", "highestCPU", "averageCPU", "gpu_max", "battery_max",
@@ -190,6 +205,7 @@ class Sampler(threading.Thread):
         self.rows, self.stop_ev = [], threading.Event()
         self.expect = None  # {"cfg", "holder", "since"}: what the fans must be doing
         self.problem, self.bad = None, 0
+        self.hot_since = None  # when the hot set first reached the shared ceiling
 
     def set_expect(self, cfg, holder):
         self.bad, self.problem = 0, None
@@ -210,6 +226,19 @@ class Sampler(threading.Thread):
         if bad and self.bad >= MISMATCH_SAMPLES:
             self.problem = bad
 
+    def check_heat(self, hotset, now=None):
+        """Abort the config once the hot set stays at or above the shared ceiling for CEILING_ABORT_S."""
+        if self.problem or not _num(hotset):
+            return
+        now = time.time() if now is None else now
+        _, ceiling = thermal_limits()
+        if hotset < ceiling:
+            self.hot_since = None
+            return
+        self.hot_since = self.hot_since or now
+        if now - self.hot_since >= CEILING_ABORT_S:
+            self.problem = f"thermal ceiling: hot set >= {ceiling:.0f} C for {CEILING_ABORT_S:.0f} s"
+
     def run(self):
         while not self.stop_ev.is_set():
             began = time.time()
@@ -226,6 +255,7 @@ class Sampler(threading.Thread):
                 row["fan_pct_mean"] = mean([fan_pct(f) for f in fans])
                 row["fan_modes"] = ";".join(str(f.get("mode")) for f in fans)
                 self.verify(fans)
+                self.check_heat(row.get("hotset"))
             except Exception as e:
                 log(f"fan read failed: {e}")
             p = self.power.get() if self.power else None
@@ -307,7 +337,7 @@ def cooldown(ctl, args):
             log(f"sensor read failed during cooldown: {e}")
             temp = None
         waited = time.time() - start
-        if temp is not None and temp <= args.start_temp:
+        if temp is not None and temp <= min(args.start_temp, thermal_limits()[0]):
             return temp
         if waited >= args.cooldown_max:
             log(f"cooldown timeout after {waited:.0f}s (hot set {temp}); continuing")
@@ -836,6 +866,20 @@ def self_test():
         assert fan_mismatch("50", [{"index": 0, "mode": 1, "minRPM": 2000, "maxRPM": 6000, "targetRPM": 4000}]) is None
         assert fan_mismatch("50", [{"index": 0, "mode": 1, "minRPM": 2000, "maxRPM": 6000, "targetRPM": 2000}])
         assert fan_mismatch("auto", [{"index": 0, "mode": 1}]) and fan_mismatch("50", [{"index": 0, "mode": 0}])
+        # Shared thermal limits: file parsing, fallbacks, and the ceiling abort clock.
+        tdir = Path(tempfile.mkdtemp())
+        (tdir / "t.json").write_text('{"target_celsius": 88, "ceiling_celsius": 99}')
+        assert thermal_limits(tdir / "t.json") == (88.0, 99.0)
+        (tdir / "bad.json").write_text('{"target_celsius": 100, "ceiling_celsius": 90}')
+        assert thermal_limits(tdir / "bad.json") == THERMAL_DEFAULTS
+        assert thermal_limits(tdir / "missing.json") == THERMAL_DEFAULTS
+        hs = Sampler(None, 1, 0, None)
+        ceiling = thermal_limits()[1]
+        hs.check_heat(ceiling + 1, now=1000); hs.check_heat(ceiling - 1, now=1050)
+        hs.check_heat(ceiling + 1, now=1060); hs.check_heat(ceiling + 2, now=1170)
+        assert hs.problem is None, hs.problem   # dipped below at 1050: the clock restarted at 1060
+        hs.check_heat(ceiling + 2, now=1180)
+        assert hs.problem and "thermal ceiling" in hs.problem, hs.problem
 
         # verdict computation
         def r(tps, pct=None, valid=True):
