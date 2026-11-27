@@ -14,6 +14,8 @@ import Foundation
 enum Updater {
     private static var busy = false
 
+    /// Fork: this only reports whether upstream (zyvren/FanPilot) has a newer release. Installing it
+    /// would replace the fork's changes, so the upstream release is merged by hand and rebuilt.
     static func checkForUpdates() {
         guard !busy else { return }
         busy = true
@@ -22,16 +24,14 @@ enum Updater {
             do {
                 let release = try await latestRelease()
                 guard AppVersion.isNewer(release.version, than: Credits.version) else {
-                    alert("FanPilot is up to date", "Version \(Credits.version) is the latest.")
+                    alert("Upstream has not moved", "This fork is based on \(Credits.version), upstream's latest release.")
                     return
                 }
-                switch offer(release) {
-                case .alertFirstButtonReturn: try await install(release)
-                case .alertSecondButtonReturn: if let page = release.pageURL { NSWorkspace.shared.open(page) }
-                default: break
+                if offer(release) == .alertFirstButtonReturn, let page = release.pageURL {
+                    NSWorkspace.shared.open(page)
                 }
             } catch {
-                alert("Update failed", "\(error.localizedDescription)\n\nYou can download FanPilot from its GitHub releases page.")
+                alert("Upstream check failed", error.localizedDescription)
             }
         }
     }
@@ -49,10 +49,10 @@ enum Updater {
 
     private static func offer(_ release: ReleaseInfo) -> NSApplication.ModalResponse {
         let alert = NSAlert()
-        alert.messageText = "FanPilot \(release.version) is available"
+        alert.messageText = "Upstream released FanPilot \(release.version)"
         let notes = release.notes.count > 900 ? String(release.notes.prefix(900)) + "\u{2026}" : release.notes
-        alert.informativeText = "You have \(Credits.version).\n\n\(notes)"
-        alert.addButton(withTitle: "Install and Relaunch")
+        alert.informativeText = "This fork is based on \(Credits.version). Merge it by hand, then rebuild:\n"
+            + "git fetch upstream && git merge \(release.version)\n\n\(notes)"
         alert.addButton(withTitle: "Release Page")
         alert.addButton(withTitle: "Later")
         NSApp.activate(ignoringOtherApps: true)

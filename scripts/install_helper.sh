@@ -14,7 +14,9 @@
 #                    or <repo>/FanPilot.app.
 #   --ctl PATH       fanpilotctl to install next to it (default: the fanpilotctl beside the daemon).
 #   --uid N          uid allowed to talk to the helper (default: the user who ran sudo).
-#   --failsafe C     temperature at which the helper forces the fans to maximum (85-100, default 95).
+#   --failsafe C     temperature at which the helper forces the fans to maximum (85-100, default 100:
+#                    on an M4 Pro under sustained LLM load, Apple's own fan control holds filtered
+#                    SoC sensors at 95-96 C, so 95 would trip during normal heavy work).
 #   --lease SECONDS  longest lease a client may ask for (5-120, default 30).
 #   --pin PATH       pin the helper to this app or binary's code signature (repeatable; implies
 #                    --reset-config). Ad-hoc signatures change with every rebuild, so reinstall after one.
@@ -37,7 +39,7 @@ PLIST_TEMPLATE="$SCRIPT_DIR/com.fanpilot.helper.plist.template"
 DAEMON_SRC=""
 CTL_SRC=""
 ALLOW_UID=""
-FAILSAFE="95"
+FAILSAFE="100"
 LEASE="30"
 RESET_CONFIG=0
 STAGE=""
