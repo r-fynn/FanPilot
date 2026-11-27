@@ -154,10 +154,10 @@ final class ModelsTests: XCTestCase {
         let s = BoostSettings()
         XCTAssertEqual(s.hysteresisC, 3)
         XCTAssertEqual(s.minHoldSeconds, 15)
-        XCTAssertEqual(s.rampUpSeconds, 12)
+        XCTAssertEqual(s.rampUpSeconds, 3)
         XCTAssertEqual(s.rampDownSeconds, 60)
         XCTAssertEqual(s.releaseDelaySeconds, 90)
-        XCTAssertEqual(s.engageDelaySeconds, 20)
+        XCTAssertEqual(s.engageDelaySeconds, 0)
     }
 
     func testCalmerDefaultsApplyOnlyWhereNothingIsSaved() throws {
@@ -167,7 +167,7 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(s.rampUpSeconds, 6)
         XCTAssertEqual(s.rampDownSeconds, 20)
         XCTAssertEqual(s.releaseDelaySeconds, 10)
-        XCTAssertEqual(s.engageDelaySeconds, 20)
+        XCTAssertEqual(s.engageDelaySeconds, 0)
         let empty = try JSONDecoder().decode(BoostSettings.self, from: Data("{}".utf8))
         XCTAssertEqual(empty, BoostSettings())
 
@@ -178,9 +178,9 @@ final class ModelsTests: XCTestCase {
 
         XCTAssertEqual(BoostSettings(engageDelaySeconds: 500).normalized().engageDelaySeconds, 120)
         XCTAssertEqual(BoostSettings(engageDelaySeconds: -3).normalized().engageDelaySeconds, 0)
-        XCTAssertEqual(BoostSettings(engageDelaySeconds: .nan).normalized().engageDelaySeconds, 20)
+        XCTAssertEqual(BoostSettings(engageDelaySeconds: .nan).normalized().engageDelaySeconds, 0)
         let bad = try JSONDecoder().decode(BoostSettings.self, from: Data(#"{"engageDelaySeconds":"soon"}"#.utf8))
-        XCTAssertEqual(bad.engageDelaySeconds, 20)
+        XCTAssertEqual(bad.engageDelaySeconds, 0)
     }
 
     func testTargetTemperatureRangeAndDefault() throws {

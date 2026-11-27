@@ -147,17 +147,17 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
     public var usePercent: Bool
     /// A fan in system control is taken over only once some demand (mode, battery or feedforward)
     /// has asked for it continuously this long. Bursts shorter than this (a compile, a page load,
-    /// the first tokens of an LLM reply) stay with the system, which handles them quietly; taking a
+    /// the first tokens of an LLM reply) can stay with the system, which handles them quietly; taking a
     /// fan for a few seconds and handing it back costs the ~3 s minimum-speed dip macOS makes on
     /// every release. Fans already held are not affected, and an emergency bypasses it.
     public var engageDelaySeconds: Double
 
-    /// Defaults are tuned for long, steady workloads (local LLM inference): slow, quiet ramps, a long
-    /// hold before handing back, and no reaction to bursts.
-    public static let defaultRampUpSeconds: Double = 12
+    /// Defaults favour cooling that is already running when the load arrives: a quick ramp up, no
+    /// wait before taking a fan over, a slow ramp down and a long hold before handing back.
+    public static let defaultRampUpSeconds: Double = 3
     public static let defaultRampDownSeconds: Double = 60
     public static let defaultReleaseDelaySeconds: Double = 90
-    public static let defaultEngageDelaySeconds: Double = 20
+    public static let defaultEngageDelaySeconds: Double = 0
     public static let engageDelayRange: ClosedRange<Double> = 0...120
 
     public init(rules: [BoostRule] = BoostSettings.defaultRules,

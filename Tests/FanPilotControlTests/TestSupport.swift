@@ -67,8 +67,11 @@ struct Harness {
     var powerW: Double?
     var now: TimeInterval = 0
 
-    init(policy: Policy, fans: [FanInput] = TestFans.inputs()) {
+    /// `legacy`: the policy as it behaved before the hold floor (a fan with no demand is released on the
+    /// adapter too). Tests of the hold itself pass `legacy: false`.
+    init(policy: Policy, fans: [FanInput] = TestFans.inputs(), legacy: Bool = true) {
         self.policy = policy
+        if legacy { self.policy.hold.onAdapter = false }
         self.fans = fans
     }
 

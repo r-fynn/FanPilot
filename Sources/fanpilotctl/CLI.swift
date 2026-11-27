@@ -28,6 +28,8 @@ enum CLI {
       power [--interval S] [--count N] [--json]
                                          SoC power (CPU/GPU/ANE/DRAM) and system watts
       smc-read KEY...                  raw SMC key (debugging)
+      replay <samples.csv> [--policy policy.json] [--battery] [--honour-idle-stop] [--steps]
+                                         run the fan controller over a bench trace (no hardware touched)
 
     Talking to the helper:
       status [--json]                    what the helper is doing right now
@@ -72,6 +74,7 @@ enum CLI {
             case "watch": return try ReadCommands.watch(args)
             case "power": return try ReadCommands.power(args)
             case "smc-read": return try ReadCommands.smcRead(args)
+            case "replay": return try ReplayCommand.run(args)
             case "status": return try DaemonCommands.status(args)
             case "daemon-ping": return try DaemonCommands.ping(args)
             case "set": return try DaemonCommands.set(args)

@@ -32,11 +32,22 @@ final class SustainedLoadTests: XCTestCase {
     /// A value exactly on the 1/64 C grid (a raw digital thermal sensor).
     private func raw(_ value: Double) -> Double { (value * 64).rounded() / 64 }
 
+    /// The slow timings this trace was written against (20 s engage delay, 12 s ramp up). The shipped
+    /// defaults are now quick; the power floor is off so the 10 s burst is judged by the delay alone.
+    private static var pinnedBoost: BoostSettings {
+        var b = BoostSettings()
+        b.engageDelaySeconds = 20
+        b.rampUpSeconds = 12
+        return b
+    }
+
     private func run() -> [Sample] {
         var rng = SeededRNG(seed: 0x11A1)
         var policy = Policy()
         policy.setMode(.curve, fanCount: 2)
         policy.maxAutoPercent = 70
+        policy.boost = Self.pinnedBoost
+        policy.powerFloor.enabled = false
         var h = Harness(policy: policy, fans: TestFans.inputs(actual: 1350))
         h.controller = FanController(configuration: .init(failsafeTempC: Self.failsafeC))
 
@@ -70,7 +81,7 @@ final class SustainedLoadTests: XCTestCase {
 
     func testTenMinutesOfLLMLoad() {
         let samples = run()
-        let defaults = BoostSettings()
+        let defaults = Self.pinnedBoost
         let spans: [Int: Double] = [0: 5349 - 1350, 1: 5777 - 1350]
         let ceilings: [Int: Double] = [0: 1350 + 0.7 * spans[0]!, 1: 1350 + 0.7 * spans[1]!]
 
