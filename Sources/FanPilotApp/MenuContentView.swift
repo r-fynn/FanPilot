@@ -164,6 +164,8 @@ struct MenuFansBlock: View {
                 .padding(.horizontal, 14)
             TargetTempControl()
                 .padding(.horizontal, 14)
+            SmartCoolingLine()
+                .padding(.horizontal, 14)
             if model.settings.lastMode != .auto, model.controlMode == .auto, model.canControlFans {
                 MenuItemButton(title: "Resume \(Fmt.modeName(model.settings.lastMode, usePercent: model.usePercent))",
                                symbol: "arrow.clockwise") { model.resumeLastMode() }

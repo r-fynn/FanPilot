@@ -176,11 +176,22 @@ extension AppModel {
     func resetController(releasingFans: Bool) {
         if releasingFans { client.releaseAll() }
         controller.reset()
+        // Prime the power reader afresh: the next sample then covers a short interval, not the whole gap.
+        socPower = nil
+        _ = socReader?.sample()
+        lastPowerSampleAt = ProcessInfo.processInfo.systemUptime
         manualCommandSince.removeAll()
         claimedFans.removeAll()
     }
 
     // MARK: Controller
+
+    /// Reads SoC power at most every 0.8 s; between reads the last sample stays.
+    private func samplePower(now: TimeInterval) {
+        guard let socReader, now - lastPowerSampleAt >= 0.8 else { return }
+        lastPowerSampleAt = now
+        if let sample = socReader.sample(), sample.socW.isFinite { socPower = sample }
+    }
 
     func startControlTimer() {
         // One second keeps ramps smooth (SPEC 5.3); it is also the retry cadence for sends. When every
@@ -230,8 +241,9 @@ extension AppModel {
         let staleAfter = max(15, Double(settings.updateIntervalSecs) * 3 + 5)
         let inputsTemps = (now - lastSampleUptime > staleAfter) ? TemperatureInputs.none : temps
 
+        samplePower(now: now)
         let output = controller.update(policy: settings.policy, fans: inputs, temps: inputsTemps,
-                                       powerSource: powerSource, now: now)
+                                       powerSource: powerSource, powerW: socPower?.socW, now: now)
 
         // While the helper's failsafe is active it refuses speed commands, so none are sent. The
         // controller keeps running on purpose: if it were wiped instead, a claim the helper still holds
@@ -384,6 +396,23 @@ extension AppModel {
     func updateCurve(_ change: (inout CurveSettings) -> Void) {
         var policy = settings.policy
         change(&policy.curve)
+        settings.policy = policy
+    }
+    func updateBattery(_ change: (inout BatterySettings) -> Void) {
+        var policy = settings.policy
+        change(&policy.battery)
+        settings.policy = policy
+    }
+
+    func updateFeedforward(_ change: (inout FeedforwardSettings) -> Void) {
+        var policy = settings.policy
+        change(&policy.feedforward)
+        settings.policy = policy
+    }
+
+    func updateTarget(_ change: (inout TargetSettings) -> Void) {
+        var policy = settings.policy
+        change(&policy.target)
         settings.policy = policy
     }
 }

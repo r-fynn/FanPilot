@@ -57,6 +57,10 @@ struct FanPane: View {
                     }
                 }
 
+                group("Smart Cooling") {
+                    SmartCoolingView()
+                }
+
                 Divider()
                 HelperStatusRow()
             }

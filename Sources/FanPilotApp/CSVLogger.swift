@@ -18,6 +18,14 @@ final class CSVLogger: @unchecked Sendable {
         var unit: TemperatureUnit
     }
 
+    /// Smart-cooling inputs and demands at the time of a row.
+    struct Cooling: Sendable {
+        var power: SoCPowerSample?
+        var batteryC: Double?
+        var batteryPercent: Double?
+        var feedforwardPercent: Double?
+    }
+
     static var defaultFolder: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/FanPilot", isDirectory: true)
@@ -59,12 +67,12 @@ final class CSVLogger: @unchecked Sendable {
     }
 
     /// Appends one sample if logging is on and the interval has elapsed.
-    func log(snapshot: SensorSnapshot, diagnostics: DiagnosticsReport?, now: Date = Date()) {
+    func log(snapshot: SensorSnapshot, diagnostics: DiagnosticsReport?, cooling: Cooling = Cooling(), now: Date = Date()) {
         queue.async { [self] in
             guard let options, options.settings.logToFile else { return }
             if let last = lastRow, now.timeIntervalSince(last) < Double(options.intervalSeconds) - 0.25 { return }
             lastRow = now
-            write(snapshot: snapshot, diagnostics: diagnostics, options: options, now: now)
+            write(snapshot: snapshot, diagnostics: diagnostics, cooling: cooling, options: options, now: now)
         }
     }
 
@@ -81,7 +89,7 @@ final class CSVLogger: @unchecked Sendable {
 
     // MARK: Queue-confined
 
-    private func write(snapshot: SensorSnapshot, diagnostics: DiagnosticsReport?, options: Options, now: Date) {
+    private func write(snapshot: SensorSnapshot, diagnostics: DiagnosticsReport?, cooling: Cooling, options: Options, now: Date) {
         var names: [String] = []
         var values: [String] = []
         let unit = options.unit
@@ -112,6 +120,12 @@ final class CSVLogger: @unchecked Sendable {
             values += [diagnostics?.fans.message ?? "", diagnostics?.sensors.message ?? "", diagnostics?.battery.message ?? ""]
         }
         guard !names.isEmpty else { return }
+        // Smart-cooling columns come last so older columns keep their positions.
+        func fixed(_ value: Double?, _ format: String) -> String { value.map { String(format: format, $0) } ?? "" }
+        names += ["SoC (W)", "GPU (W)", "CPU (W)", "Battery (\(unit.symbol))", "Battery Demand (%)", "Power Demand (%)"]
+        values += [fixed(cooling.power?.socW, "%.2f"), fixed(cooling.power?.gpuW, "%.2f"), fixed(cooling.power?.cpuW, "%.2f"),
+                   fixed(cooling.batteryC.map { unit.convert(fromCelsius: $0) }, "%.1f"),
+                   fixed(cooling.batteryPercent, "%.0f"), fixed(cooling.feedforwardPercent, "%.0f")]
 
         let header = (["Date", "Time"] + names).map(Self.csvEscape).joined(separator: ",")
         let row = ([Self.dateString(now, iso: options.settings.useISO8601Dates), Self.timeString(now)] + values)
