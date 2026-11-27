@@ -43,13 +43,37 @@ done
 [ "$(uname -s)" = "Darwin" ] || die "FanPilot builds on macOS only"
 cd "$ROOT"
 
-# --- 1. Compile.
+# --- 1. Compile, with the commit stamped into BuildStamp.swift so the app and fanpilotd of this
+# bundle both report it (the app compares it with the installed helper's `hello`). The file is put
+# back exactly as it was afterwards, also when the build fails or is interrupted.
+STAMP_FILE="$ROOT/Sources/FanPilotKit/BuildStamp.swift"
+STAMP_BACKUP=""
+restore_stamp() {
+    if [ -n "$STAMP_BACKUP" ] && [ -f "$STAMP_BACKUP" ]; then
+        cp "$STAMP_BACKUP" "$STAMP_FILE" && rm -f "$STAMP_BACKUP"
+    else
+        git -C "$ROOT" checkout -- "Sources/FanPilotKit/BuildStamp.swift" 2>/dev/null || true
+    fi
+    STAMP_BACKUP=""
+}
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    info "swift build -c release"
+    # Judge dirtiness before the stamp itself modifies the tree.
+    COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+        COMMIT="$COMMIT-dirty"
+    fi
+    STAMP_BACKUP="$(mktemp "${TMPDIR:-/tmp}/fanpilot-buildstamp.XXXXXX")"
+    cp "$STAMP_FILE" "$STAMP_BACKUP"
+    trap restore_stamp EXIT
+    sed -i '' -E "s/(public static let commit = )\"[^\"]*\"/\1\"$COMMIT\"/" "$STAMP_FILE"
+    grep -q "\"$COMMIT\"" "$STAMP_FILE" || die "could not stamp $STAMP_FILE"
+    info "swift build -c release (build $COMMIT)"
     # One invocation per product: with several --product flags the build system only honors the last.
     for product in FanPilotApp fanpilotd fanpilotctl; do
         swift build -c release --scratch-path "$SCRATCH" --product "$product"
     done
+    restore_stamp
+    trap - EXIT
 fi
 BIN_DIR="$(swift build -c release --scratch-path "$SCRATCH" --show-bin-path)"
 for product in FanPilotApp fanpilotd fanpilotctl; do

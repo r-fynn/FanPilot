@@ -162,6 +162,24 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(fan?["hasFtst"] as? Bool, false)
     }
 
+    func testHelloBuildIsOptionalAndTolerant() throws {
+        let stamped = WireReply.success(id: 1, body: .hello(HelloReply(fans: sampleFans, failsafeTempC: 95, leaseMaxS: 30,
+                                                                       monitorOnly: false, build: "3650e2b-dirty")))
+        XCTAssertEqual(try json(stamped)["build"] as? String, "3650e2b-dirty")
+        XCTAssertEqual(try WireCodec.decodeReply(WireCodec.encode(stamped)), stamped)
+
+        // An older helper omits it; a garbled one must not break the handshake.
+        for line in [#"{"id":1,"ok":true,"op":"hello","version":"1.0.0","proto":1,"fans":[],"failsafeTempC":95,"leaseMaxS":30,"monitorOnly":false}"#,
+                     #"{"id":1,"ok":true,"op":"hello","version":"1.0.0","proto":1,"fans":[],"failsafeTempC":95,"leaseMaxS":30,"monitorOnly":false,"build":42}"#] {
+            guard case .hello(let hello) = try WireCodec.decodeReply(Data(line.utf8)).body else { return XCTFail(line) }
+            XCTAssertNil(hello.build)
+            XCTAssertEqual(hello.version, "1.0.0")
+        }
+        XCTAssertNil(try json(WireReply.success(id: 1, body: .hello(HelloReply(fans: [], failsafeTempC: 95, leaseMaxS: 30,
+                                                                              monitorOnly: true))))["build"])
+        XCTAssertFalse(BuildStamp.commit.isEmpty)
+    }
+
     func testErrorReplyJSONShapeMatchesSpec() throws {
         let object = try json(WireReply.failure(id: 5, op: .set, code: .noSuchFan, message: "no fan 7"))
         XCTAssertEqual(object["ok"] as? Bool, false)

@@ -36,6 +36,7 @@ final class HelperEngineTests: XCTestCase {
         XCTAssertEqual(hello.failsafeTempC, 95)
         XCTAssertEqual(hello.leaseMaxS, 30)
         XCTAssertFalse(hello.monitorOnly)
+        XCTAssertEqual(hello.build, BuildStamp.commit, "the helper reports the commit it was built from")
     }
 
     func testHelloUsesTheAppsFanNamesWhenTheModelIsKnown() {

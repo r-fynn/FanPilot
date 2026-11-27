@@ -478,7 +478,8 @@ public final class HelperEngine {
                    failsafeTempC: failsafe.triggerC,
                    leaseMaxS: config.leaseMaxSeconds,
                    monitorOnly: topology.isMonitorOnly,
-                   monitorReason: topology.monitorReason)
+                   monitorReason: topology.monitorReason,
+                   build: BuildStamp.commit)
     }
 
     private func statusReply(now: TimeInterval) -> StatusReply {

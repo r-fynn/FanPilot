@@ -232,10 +232,13 @@ public struct HelloReply: Hashable, Sendable {
     public var monitorOnly: Bool
     /// Human readable reason for `monitorOnly`.
     public var monitorReason: String?
+    /// `BuildStamp.commit` of the helper binary. Nil from helpers built before the field existed,
+    /// which is itself a sign the installed helper is older than the app.
+    public var build: String?
 
     public init(version: String = Constants.helperVersion, proto: Int = Constants.protocolVersion,
                 fans: [FanInfo], failsafeTempC: Double, leaseMaxS: Double,
-                monitorOnly: Bool, monitorReason: String? = nil) {
+                monitorOnly: Bool, monitorReason: String? = nil, build: String? = nil) {
         self.version = version
         self.proto = proto
         self.fans = fans
@@ -243,6 +246,7 @@ public struct HelloReply: Hashable, Sendable {
         self.leaseMaxS = leaseMaxS
         self.monitorOnly = monitorOnly
         self.monitorReason = monitorReason
+        self.build = build
     }
 }
 
@@ -380,7 +384,7 @@ public struct WireReply: Hashable, Sendable, Codable {
     private enum CodingKeys: String, CodingKey {
         case id, ok, op, err, msg, forcedRPM
         // hello
-        case version, proto, fans, failsafeTempC, leaseMaxS, monitorOnly, monitorReason
+        case version, proto, fans, failsafeTempC, leaseMaxS, monitorOnly, monitorReason, build
         // status
         case failsafe, lastError, dict
         // set / setAll / auto / heartbeat
@@ -409,7 +413,9 @@ public struct WireReply: Hashable, Sendable, Codable {
                 failsafeTempC: try c.decodeIfPresent(Double.self, forKey: .failsafeTempC) ?? Constants.defaultFailsafeTempC,
                 leaseMaxS: try c.decodeIfPresent(Double.self, forKey: .leaseMaxS) ?? Constants.defaultLeaseMaxSeconds,
                 monitorOnly: try c.decodeIfPresent(Bool.self, forKey: .monitorOnly) ?? false,
-                monitorReason: try c.decodeIfPresent(String.self, forKey: .monitorReason)))
+                monitorReason: try c.decodeIfPresent(String.self, forKey: .monitorReason),
+                // Optional and informational: a malformed value must not fail the handshake.
+                build: (try? c.decodeIfPresent(String.self, forKey: .build)) ?? nil))
         case .status:
             self.body = .status(StatusReply(
                 fans: try c.decodeIfPresent([FanStatus].self, forKey: .fans) ?? [],
@@ -448,6 +454,7 @@ public struct WireReply: Hashable, Sendable, Codable {
             try c.encode(h.leaseMaxS, forKey: .leaseMaxS)
             try c.encode(h.monitorOnly, forKey: .monitorOnly)
             try c.encodeIfPresent(h.monitorReason, forKey: .monitorReason)
+            try c.encodeIfPresent(h.build, forKey: .build)
         case .status(let s):
             try c.encode(s.fans, forKey: .fans)
             try c.encode(s.failsafe, forKey: .failsafe)
