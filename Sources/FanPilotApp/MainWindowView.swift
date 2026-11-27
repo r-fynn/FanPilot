@@ -179,6 +179,7 @@ struct FansSection: View {
                 if let text = hardwareStatusText {
                     Text(text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
+                SmartCoolingLine()
                 Spacer(minLength: 8)
                 if model.controlMode == .manual {
                     Picker("Unit", selection: Binding(get: { model.manualUnit }, set: { model.setManualUnit($0) })) {

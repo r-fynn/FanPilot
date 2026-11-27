@@ -70,6 +70,8 @@ final class AppModel: ObservableObject {
     @Published var helper = HelperState()
     @Published var powerSource: PowerSource = .adapter
     @Published var lastOutput: ControllerOutput?
+    /// Latest SoC power (refreshed at most every 0.8 s from the control tick); nil until a real sample exists.
+    @Published var socPower: SoCPowerSample?
     @Published var diagnostics: DiagnosticsReport?
     @Published var battery: BatteryInfo = .absent
     @Published var notice: Notice?
@@ -90,6 +92,9 @@ final class AppModel: ObservableObject {
     var monitor: SensorMonitor?
     let client = HelperClient(socketPath: ProcessInfo.processInfo.environment["FANPILOT_SOCKET"] ?? Constants.socketPath)
     let power = PowerMonitor()
+    /// nil where IOReport is unavailable: the power feedforward then simply has no input.
+    let socReader = SoCPowerReader()
+    var lastPowerSampleAt: TimeInterval = 0
     let notifier = Notifier()
     let logger = CSVLogger()
     let hotKeys = HotKeyManager()

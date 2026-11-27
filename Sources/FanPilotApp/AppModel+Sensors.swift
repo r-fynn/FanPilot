@@ -57,6 +57,7 @@ extension AppModel {
             averageCPU: new.aggregates.averageCPU,
             highestCPU: new.aggregates.highestCPU,
             hotSetMax: new.aggregates.hotSetMax,
+            battery: new.readings.filter { $0.valid && $0.sensor.area == .battery && $0.value.isFinite }.map(\.value).max(),
             sensors: Dictionary(uniqueKeysWithValues: new.readings.filter(\.valid).map { ($0.id, $0.value) }))
 
         // The fan count is known only from the first snapshot on: size the per-fan policy to it.
@@ -71,7 +72,10 @@ extension AppModel {
         controlTick()
         refreshStatusItem()
         evaluateAlerts()
-        logger.log(snapshot: new, diagnostics: diagnostics)
+        logger.log(snapshot: new, diagnostics: diagnostics,
+                   cooling: CSVLogger.Cooling(power: socPower, batteryC: temps.battery,
+                                              batteryPercent: lastOutput?.batteryPercent,
+                                              feedforwardPercent: lastOutput?.feedforwardPercent))
 
         snapshotCounter += 1
         if snapshotCounter == 1 || snapshotCounter % 5 == 0 { refreshDiagnostics() }
