@@ -65,7 +65,9 @@ final class LiveSensorsTests: XCTestCase {
         XCTAssertFalse(cpu.isEmpty, "a Mac has CPU temperature sensors")
         for r in cpu {
             XCTAssertGreaterThan(r.value, 20, "\(r.sensor.name)")
-            XCTAssertLessThan(r.value, 100, "\(r.sensor.name) is implausibly hot")
+            // Cores legitimately reach ~101-105 C under sustained load (measured on an M4 Pro); the chip
+            // throttles around 105-110 C, so only values beyond that are implausible.
+            XCTAssertLessThan(r.value, 112, "\(r.sensor.name) is implausibly hot")
         }
         XCTAssertLessThan(tickTime, 1.0, "a full poll must still be cheap")
         XCTAssertLessThan(steady.max() ?? 0, 0.5, "a steady-state poll reads the curated sensors only (an HID pass costs about 80 ms)")

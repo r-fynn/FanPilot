@@ -1,4 +1,5 @@
 import FanPilotKit
+import FanPilotSensors
 import XCTest
 @testable import FanPilotHelperCore
 
@@ -44,6 +45,14 @@ final class LiveReadOnlyTests: XCTestCase {
         let reading = provider.read()
         print("[live] composite hot set: \(reading.maxTempC.map { String(format: "%.1f", $0) } ?? "nil") C (\(reading.hottest ?? "-")), \(reading.sensorCount) sensors")
         let max = try XCTUnwrap(reading.maxTempC)
+        // The check is about limit-like constants on an idle machine; under real load the hot set is
+        // legitimately near the failsafe, so only assert when the SoC is close to idle.
+        let reader = SoCPowerReader()
+        _ = reader?.sample()
+        Thread.sleep(forTimeInterval: 0.5)
+        if let watts = reader?.sample()?.socW, watts > 10 {
+            throw XCTSkip(String(format: "machine is busy (SoC %.0f W): idle-only assertion", watts))
+        }
         XCTAssertLessThan(max, 95, "limit-like constants must not trip the failsafe on an idle machine")
     }
 
@@ -63,6 +72,10 @@ final class LiveReadOnlyTests: XCTestCase {
 
     func testEngineStartAndStatusOnTheRealSMCNeverWrites() throws {
         let smc = try openSMC()
+        // A fan in manual mode belongs to the running FanPilot helper; this engine would take it for a
+        // leftover, try to release it (refused on the read-only connection) and report it as owned.
+        let held = FanTopology.discover(smc: smc).fans.filter { FanKeyReader.mode(smc: smc, fan: $0).map { $0 != 0 } ?? false }
+        if !held.isEmpty { throw XCTSkip("fans are held by the running FanPilot helper") }
         let engine = HelperEngine(smc: smc, hotSet: SMCHotSetReader(smc: smc, includeHID: false),
                                   config: HelperConfig(allowedUIDs: [UInt32(getuid())]),
                                   sleep: { _ in })

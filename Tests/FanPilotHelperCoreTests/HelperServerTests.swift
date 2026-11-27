@@ -577,7 +577,9 @@ final class CodeSignatureTests: XCTestCase {
     /// The install script pins `codesign -dvvv` CDHash values; the helper compares what the Security
     /// framework reports. They must be the same number.
     func testCdhashOfAFileMatchesTheCodesignTool() throws {
-        let executable = try XCTUnwrap(Bundle(for: CodeSignatureTests.self).executableURL)
+        // Under Xcode this is the .xctest bundle; a plain test runner binary (Tools/TestRunner) has no
+        // bundle executable, so fall back to the running binary, which the linker signs ad hoc too.
+        let executable = try XCTUnwrap(Bundle(for: CodeSignatureTests.self).executableURL ?? Bundle.main.executableURL)
         let ours = try XCTUnwrap(CodeSignature.cdhash(ofFileAt: executable), "the test bundle is not code signed")
 
         let process = Process()
