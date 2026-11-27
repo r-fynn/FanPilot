@@ -143,6 +143,23 @@ final class WireTests: XCTestCase {
         }
     }
 
+    /// The watchdog fields are optional on the wire: they round-trip, and an older helper's status
+    /// (without them) still decodes.
+    func testFanStatusFaultFieldsRoundTripAndAreOptional() throws {
+        let stuck = FanStatus(index: 1, actualRPM: 0, targetRPM: 0, mode: 1, minRPM: 2317, maxRPM: 7826,
+                              owned: true, leaseRemainS: 0, releasePending: true, fault: "stopped while held", fbad: true)
+        let reply = WireReply.success(id: 2, body: .status(StatusReply(fans: [stuck])))
+        let data = try WireCodec.encode(reply)
+        XCTAssertEqual(try WireCodec.decodeReply(data), reply)
+
+        let old = #"{"id":2,"ok":true,"op":"status","fans":[{"index":0,"actualRPM":0,"targetRPM":0,"mode":3,"minRPM":2317,"maxRPM":7826,"owned":false,"leaseRemainS":0}],"failsafe":{"active":false}}"#
+        let decoded = try WireCodec.decodeReply(Data(old.utf8))
+        guard case .status(let status) = decoded.body else { return XCTFail("\(decoded)") }
+        XCTAssertNil(status.fans[0].releasePending)
+        XCTAssertNil(status.fans[0].fault)
+        XCTAssertNil(status.fans[0].fbad)
+    }
+
     func testHelloReplyJSONShapeMatchesSpec() throws {
         let reply = WireReply.success(id: 1, body: .hello(HelloReply(fans: sampleFans, failsafeTempC: 95,
                                                                      leaseMaxS: 30, monitorOnly: false)))

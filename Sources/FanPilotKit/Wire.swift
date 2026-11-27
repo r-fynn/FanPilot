@@ -262,11 +262,23 @@ public struct FanStatus: Hashable, Sendable, Codable, Identifiable {
     public var owned: Bool
     /// Seconds until the lease expires; 0 if not owned.
     public var leaseRemainS: Double
+    /// The helper's release of this fan to auto has not stuck yet (the mode key refuses writes); it
+    /// holds a safety speed and keeps retrying. Absent from older helpers.
+    public var releasePending: Bool?
+    /// The helper's watchdog flagged the fan ("manual without owner", "target below minimum",
+    /// "stopped while held", "FBAD"). Absent from older helpers and when nothing is wrong.
+    public var fault: String?
+    /// The SMC's `FBAD` bit for this fan (latched until reboot). Absent from older helpers.
+    public var fbad: Bool?
 
     public var id: Int { index }
 
+    /// macOS's idle fan-stop mode byte (Apple Silicon): system control with the fan at 0 RPM.
+    public static let idleStopMode = 3
+
     public init(index: Int, actualRPM: Double, targetRPM: Double, mode: Int, minRPM: Double,
-                maxRPM: Double, owned: Bool, leaseRemainS: Double) {
+                maxRPM: Double, owned: Bool, leaseRemainS: Double,
+                releasePending: Bool? = nil, fault: String? = nil, fbad: Bool? = nil) {
         self.index = index
         self.actualRPM = actualRPM
         self.targetRPM = targetRPM
@@ -275,6 +287,9 @@ public struct FanStatus: Hashable, Sendable, Codable, Identifiable {
         self.maxRPM = maxRPM
         self.owned = owned
         self.leaseRemainS = leaseRemainS
+        self.releasePending = releasePending
+        self.fault = fault
+        self.fbad = fbad
     }
 
     public init(reading: FanReading, owned: Bool, leaseRemainS: Double) {
