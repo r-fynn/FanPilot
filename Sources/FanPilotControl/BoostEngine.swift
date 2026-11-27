@@ -18,10 +18,16 @@ public struct BoostEvaluation: Equatable, Sendable {
     public var goals: [Int: Goal]
     /// Rules that are currently active, in rule order.
     public var activeRuleIDs: [UUID]
+    /// Fans whose every applicable rule has had no readable sensor for
+    /// `BoostEngine.sensorSilenceLimitSeconds` while other sensors still report: Boost cannot judge
+    /// anything for them, so `FanController` hands them back instead of letting battery or
+    /// feedforward demand hold them on their own.
+    public var lostFans: Set<Int>
 
-    public init(goals: [Int: Goal] = [:], activeRuleIDs: [UUID] = []) {
+    public init(goals: [Int: Goal] = [:], activeRuleIDs: [UUID] = [], lostFans: Set<Int> = []) {
         self.goals = goals
         self.activeRuleIDs = activeRuleIDs
+        self.lostFans = lostFans
     }
 }
 
@@ -47,6 +53,9 @@ public struct BoostEngine: Equatable, Sendable {
     private var activeSince: [UUID: TimeInterval] = [:]
     /// Rule id -> time its sensor stopped reporting while other sensors still did.
     private var unreadableSince: [UUID: TimeInterval] = [:]
+    /// Rule id -> time its sensor went missing while others reported, for every rule (active or
+    /// not). Feeds `BoostEvaluation.lostFans`.
+    private var missingSince: [UUID: TimeInterval] = [:]
     /// A rule bound to one sensor releases after that sensor has been silent this long. With every
     /// sensor dark the state is frozen instead: `FanController` handles total blindness itself.
     public static let sensorSilenceLimitSeconds: TimeInterval = 10
@@ -58,6 +67,7 @@ public struct BoostEngine: Equatable, Sendable {
     public mutating func reset() {
         activeSince.removeAll()
         unreadableSince.removeAll()
+        missingSince.removeAll()
     }
 
     /// Evaluates the rules and returns the winning goal for each fan in `fanIndices`.
@@ -69,9 +79,15 @@ public struct BoostEngine: Equatable, Sendable {
 
         var next: [UUID: TimeInterval] = [:]
         var silent: [UUID: TimeInterval] = [:]
+        var missing: [UUID: TimeInterval] = [:]
         for rule in rules {
             let since = activeSince[rule.id]
             guard let temp = temps.value(for: rule.sensor) else {
+                if let earlier = missingSince[rule.id] {
+                    missing[rule.id] = earlier
+                } else if temps.hasData {
+                    missing[rule.id] = now      // all dark is FanController's blind case, not this
+                }
                 // Sensor unreadable. If everything is dark keep the state we had: a rule that was
                 // holding the fans up keeps doing so (FanController releases to auto after its blind
                 // timeout), and one that was quiet stays quiet. If only THIS sensor went missing
@@ -99,6 +115,7 @@ public struct BoostEngine: Equatable, Sendable {
         }
         activeSince = next
         unreadableSince = silent
+        missingSince = missing
 
         var goals: [Int: BoostEvaluation.Goal] = [:]
         for fan in fanIndices {
@@ -112,6 +129,15 @@ public struct BoostEngine: Equatable, Sendable {
             }
             if let best { goals[fan] = best }
         }
-        return BoostEvaluation(goals: goals, activeRuleIDs: rules.filter { next[$0.id] != nil }.map(\.id))
+        var lost: Set<Int> = []
+        for fan in fanIndices {
+            let applicable = rules.filter { $0.fanIndex == nil || $0.fanIndex == fan }
+            let allMissing = applicable.allSatisfy { rule in
+                missing[rule.id].map { now - $0 >= Self.sensorSilenceLimitSeconds } ?? false
+            }
+            if !applicable.isEmpty, allMissing, goals[fan] == nil { lost.insert(fan) }
+        }
+        return BoostEvaluation(goals: goals, activeRuleIDs: rules.filter { next[$0.id] != nil }.map(\.id),
+                               lostFans: lost)
     }
 }

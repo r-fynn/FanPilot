@@ -17,8 +17,13 @@ public final class SensorsHotSetProvider: HotSetProvider {
     private let engine: SensorEngine
     private var prepared = false
 
-    public init(smc: SMCClient, hardware: HardwareInfo = .current()) {
-        self.engine = SensorEngine(smc: smc, hardware: hardware)
+    /// - Parameter hidProvider: replaces the live HID read (tests); nil reads the real sensors.
+    public init(smc: SMCClient, hardware: HardwareInfo = .current(), hidProvider: SensorEngine.HIDProvider? = nil) {
+        if let hidProvider {
+            self.engine = SensorEngine(smc: smc, hardware: hardware, hidProvider: hidProvider)
+        } else {
+            self.engine = SensorEngine(smc: smc, hardware: hardware)
+        }
     }
 
     public func refresh() {
@@ -39,15 +44,26 @@ public final class SensorsHotSetProvider: HotSetProvider {
         var best: Double?
         var bestID: String?
         var count = 0
-        for reading in engine.refresh().readings where Self.failsafeAreas.contains(reading.sensor.area) {
+        // A held reading is the sensor's last value repeated while it has none (a parked core): to
+        // the failsafe it is missing. Counting it would let a stale cool value mask a hot machine
+        // and keep a blind helper believing it can see.
+        let readings = engine.refresh().readings.filter { Self.failsafeAreas.contains($0.sensor.area) && !$0.held }
+        // Same raw-hotspot rule as `SMCHotSetReader` (and the app), judged on this very sample.
+        let ruled = { (reading: SensorReading) in
+            self.engine.hardware.isAppleSilicon && reading.sensor.source == .smc
+                && HotSetRules.isHotSMCKey(reading.sensor.key)
+        }
+        let shift = HotSetRules.hasFilteredReading(readings.filter { $0.valid && ruled($0) }.map { $0.value })
+        for reading in readings {
             // A reading above the display range is N/A for the UI but is exactly what the failsafe
             // must not ignore. Non-finite values and sentinels are not usable.
             let usable = reading.valid || (reading.value.isFinite && reading.value >= Constants.maxValidTempC
                                            && reading.value < SMCHotSetReader.garbageCeilingC)
             guard usable else { continue }
             count += 1
-            if best == nil || reading.value > best! {
-                best = reading.value
+            let value = ruled(reading) ? HotSetRules.effectiveTemperature(reading.value, shiftRaw: shift) : reading.value
+            if best == nil || value > best! {
+                best = value
                 bestID = reading.sensor.id
             }
         }

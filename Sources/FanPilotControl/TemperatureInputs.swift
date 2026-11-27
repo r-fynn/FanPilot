@@ -14,7 +14,8 @@ public struct TemperatureInputs: Equatable, Sendable {
     public var highest: Double?
     public var averageCPU: Double?
     public var highestCPU: Double?
-    /// Hottest of the failsafe hot set (CPU, GPU, SoC die). Used for the emergency ramp bypass;
+    /// Hottest of the failsafe hot set (CPU, GPU, SoC die), judged like the helper judges it (raw
+    /// hotspots shifted, held readings left out). Drives the emergency bypass and Target mode;
     /// falls back to `highest` when nil.
     public var hotSetMax: Double?
     /// Hottest valid battery sensor. Not part of the hot set or the emergency temperature.
@@ -47,7 +48,11 @@ public struct TemperatureInputs: Equatable, Sendable {
 
     /// Aggregates are the mean / max of the valid readings, kept as floats.
     /// An empty CPU area falls back to the SoC die sensors, then to the overall figures.
-    public init(readings: [SensorReading], sampledAt: TimeInterval) {
+    ///
+    /// The hot set follows the helper's failsafe rules (`HotSetRules`): held readings do not count
+    /// and, with `shiftRawHotspots` (Apple Silicon), raw hotspot readings count
+    /// `HotSetRules.rawHotspotOffsetC` lower while a filtered reading exists.
+    public init(readings: [SensorReading], sampledAt: TimeInterval, shiftRawHotspots: Bool = true) {
         var all: [Double] = []
         var cpu: [Double] = []
         var soc: [Double] = []
@@ -55,12 +60,21 @@ public struct TemperatureInputs: Equatable, Sendable {
         var hot: Double?
         var battery: Double?
 
+        func ruled(_ reading: SensorReading) -> Bool {
+            shiftRawHotspots && reading.sensor.source == .smc && HotSetRules.isHotSMCKey(reading.sensor.key)
+        }
+        let hotReadings = readings.filter { Self.hotSetAreas.contains($0.sensor.area) && !$0.held }
+        let shift = HotSetRules.hasFilteredReading(hotReadings.filter { $0.valid && ruled($0) }.map { $0.value })
+        func hotValue(_ reading: SensorReading) -> Double {
+            ruled(reading) ? HotSetRules.effectiveTemperature(reading.value, shiftRaw: shift) : reading.value
+        }
+
         for reading in readings {
             // An over-range value on a hot-set sensor is invalid for display but must still push
             // towards cooling: fail towards more airflow, never less.
-            if reading.value.isFinite, reading.value >= Constants.maxValidTempC,
+            if reading.value.isFinite, reading.value >= Constants.maxValidTempC, !reading.held,
                Self.hotSetAreas.contains(reading.sensor.area) {
-                hot = Swift.max(hot ?? -.infinity, reading.value)
+                hot = Swift.max(hot ?? -.infinity, hotValue(reading))
             }
             guard reading.valid, Constants.isValidTemperature(reading.value) else { continue }
             let value = reading.value
@@ -72,8 +86,8 @@ public struct TemperatureInputs: Equatable, Sendable {
             case .battery: battery = Swift.max(battery ?? -.infinity, value)
             default: break
             }
-            if Self.hotSetAreas.contains(reading.sensor.area) {
-                hot = Swift.max(hot ?? -.infinity, value)
+            if Self.hotSetAreas.contains(reading.sensor.area), !reading.held {
+                hot = Swift.max(hot ?? -.infinity, hotValue(reading))
             }
         }
 

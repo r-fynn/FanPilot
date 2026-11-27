@@ -95,14 +95,34 @@ public struct SensorReading: Hashable, Codable, Sendable, Identifiable {
     /// Degrees Celsius.
     public var value: Double
     public var valid: Bool
+    /// True when `value` is not live: the sensor had no reading this pass and its last valid value
+    /// is being shown for a short while (`SensorEngine.missingHoldSeconds`, parked cores). Fine for
+    /// display; anything safety-related (the failsafe, blind detection, the emergency bypass) must
+    /// treat a held reading as missing, since a stale cool value could hide a hot machine.
+    public var held: Bool
 
     public var id: String { sensor.id }
 
-    public init(sensor: Sensor, value: Double, valid: Bool) {
+    public init(sensor: Sensor, value: Double, valid: Bool, held: Bool = false) {
         self.sensor = sensor
         self.value = value
         self.valid = valid
+        self.held = held
     }
+
+    private enum CodingKeys: String, CodingKey { case sensor, value, valid, held }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // `held` is newer than the rest: older encodings omit it.
+        self.init(sensor: try c.decode(Sensor.self, forKey: .sensor),
+                  value: try c.decode(Double.self, forKey: .value),
+                  valid: try c.decode(Bool.self, forKey: .valid),
+                  held: c.value(.held, default: false))
+    }
+
+    /// A live, valid reading that safety logic may rely on.
+    public var isLive: Bool { valid && !held }
 
     /// An N/A reading for `sensor`.
     public static func unavailable(_ sensor: Sensor) -> SensorReading {

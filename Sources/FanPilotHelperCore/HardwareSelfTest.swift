@@ -5,7 +5,8 @@ import Foundation
 /// does the fan always get back to the system?
 ///
 ///     (a) read-only dump of the fan keys and the hot set
-///     (b) fan to manual mode with nothing else changed; read back now and after 2 s (does the OS revert?)
+///     (b) fan to manual mode with nothing else changed (on a busy machine: holding its current speed
+///         as the target); read back now and after 2 s (does the OS revert?), watching the temperature
 ///     (c) target = minimum + 10 % of the range; sample the actual RPM every 0.5 s for 15 s
 ///     (d) release; verify the mode is back to auto and stays there
 ///
@@ -117,7 +118,8 @@ public final class HardwareSelfTest {
         }
 
         let writer = FanWriter(smc: smc, topology: topology, sleep: sleeper)
-        let report = hardwareSteps(writer: writer, info: info, target: target, abortTempC: abortLimit)
+        let report = hardwareSteps(writer: writer, info: info, target: target, abortTempC: abortLimit,
+                                   holdRPM: coolingOnly ? currentRPM : nil)
         // Whatever happened above, nothing may be left in manual mode.
         writer.releaseAll(reason: "selftest cleanup")
         _ = writer.forceRelease(fan: info.index, reason: "selftest cleanup")
@@ -130,11 +132,21 @@ public final class HardwareSelfTest {
 
     // MARK: Steps b - d
 
-    private func hardwareSteps(writer: FanWriter, info: FanInfo, target: Double, abortTempC: Double) -> Report {
-        // (b) Manual mode alone.
+    /// - Parameter holdRPM: on a busy machine (cooling-only mode) the speed the system was running the
+    ///   fan at. Manual mode with no target would leave whatever stale target the key holds (often
+    ///   the minimum) in charge of a warm machine, so step (b) writes this speed as the target
+    ///   together with the mode switch.
+    private func hardwareSteps(writer: FanWriter, info: FanInfo, target: Double, abortTempC: Double,
+                               holdRPM: Double? = nil) -> Report {
+        // (b) Manual mode alone (or, warm, manual mode holding the current speed).
         output("== (b) manual mode ==")
         do {
-            try writer.engageManualMode(fan: info.index)
+            if let holdRPM {
+                let held = try writer.takeover(fan: info.index, rpm: holdRPM)
+                record("held speed", .info, "\(Int(held.applied)) RPM, the speed the system had chosen (the machine is warm)")
+            } else {
+                try writer.engageManualMode(fan: info.index)
+            }
         } catch {
             return finish(false, "the SMC rejected manual mode: \(error)", step: "manual mode")
         }
@@ -143,7 +155,7 @@ public final class HardwareSelfTest {
         guard right == 1 else {
             return finish(false, "manual mode did not stick", step: "manual mode")
         }
-        sleep(settings.observeModeSeconds)
+        if let failure = observe(seconds: settings.observeModeSeconds, abortTempC: abortTempC) { return failure }
         let later = FanKeyReader.mode(smc: smc, fan: info)
         guard later == 1 else {
             record("mode after \(settings.observeModeSeconds) s", .fail,
@@ -226,6 +238,29 @@ public final class HardwareSelfTest {
     }
 
     // MARK: Helpers
+
+    /// Waits `seconds` while sampling the hot set every `sampleInterval`, as step (c) does: the fan is
+    /// in manual mode during the wait, so the machine must not be left to heat up unwatched.
+    /// - Returns: a failed report if the temperature is lost or reaches the abort limit (or the user
+    ///   interrupts), nil when the wait completed.
+    private func observe(seconds: TimeInterval, abortTempC: Double) -> Report? {
+        var elapsed: TimeInterval = 0
+        while true {
+            if abortRequested() { return abortReport() }
+            guard let temp = hotSet.read().maxTempC else {
+                record("temperature", .abort, "no temperature readable during the test")
+                return finish(false, "aborted: lost sight of the temperatures", step: "manual mode")
+            }
+            if temp >= abortTempC {
+                record("temperature", .abort, "\(CLISupport.tempText(temp)) reached the abort limit of \(Int(abortTempC)) C")
+                return finish(false, "aborted: the machine got too hot during the test", step: "manual mode")
+            }
+            if elapsed >= seconds { return nil }
+            let step = min(settings.sampleInterval > 0 ? settings.sampleInterval : seconds, seconds - elapsed)
+            sleep(step)
+            elapsed += step
+        }
+    }
 
     private func sleep(_ seconds: TimeInterval) {
         // Sleep in slices so an interrupt is noticed quickly.

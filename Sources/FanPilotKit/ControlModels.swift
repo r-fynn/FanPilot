@@ -145,11 +145,28 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
     public var releaseDelaySeconds: Double
     /// True: rules use their percent ("Auto Boost"). False: any firing rule means 100% ("Auto Max").
     public var usePercent: Bool
+    /// A fan in system control is taken over only once some demand (mode, battery or feedforward)
+    /// has asked for it continuously this long. Bursts shorter than this (a compile, a page load,
+    /// the first tokens of an LLM reply) stay with the system, which handles them quietly; taking a
+    /// fan for a few seconds and handing it back costs the ~3 s minimum-speed dip macOS makes on
+    /// every release. Fans already held are not affected, and an emergency bypasses it.
+    public var engageDelaySeconds: Double
+
+    /// Defaults are tuned for long, steady workloads (local LLM inference): slow, quiet ramps, a long
+    /// hold before handing back, and no reaction to bursts.
+    public static let defaultRampUpSeconds: Double = 12
+    public static let defaultRampDownSeconds: Double = 60
+    public static let defaultReleaseDelaySeconds: Double = 90
+    public static let defaultEngageDelaySeconds: Double = 20
+    public static let engageDelayRange: ClosedRange<Double> = 0...120
 
     public init(rules: [BoostRule] = BoostSettings.defaultRules,
                 hysteresisC: Double = 3, minHoldSeconds: Double = 15,
-                rampUpSeconds: Double = 6, rampDownSeconds: Double = 20,
-                releaseDelaySeconds: Double = 10, usePercent: Bool = true) {
+                rampUpSeconds: Double = BoostSettings.defaultRampUpSeconds,
+                rampDownSeconds: Double = BoostSettings.defaultRampDownSeconds,
+                releaseDelaySeconds: Double = BoostSettings.defaultReleaseDelaySeconds,
+                usePercent: Bool = true,
+                engageDelaySeconds: Double = BoostSettings.defaultEngageDelaySeconds) {
         self.rules = rules
         self.hysteresisC = hysteresisC
         self.minHoldSeconds = minHoldSeconds
@@ -157,6 +174,7 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
         self.rampDownSeconds = rampDownSeconds
         self.releaseDelaySeconds = releaseDelaySeconds
         self.usePercent = usePercent
+        self.engageDelaySeconds = engageDelaySeconds
     }
 
     /// Rules for the given power source, in order (order breaks ties between equal percents).
@@ -183,6 +201,7 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case rules, hysteresisC, minHoldSeconds, rampUpSeconds, rampDownSeconds, releaseDelaySeconds, usePercent
+        case engageDelaySeconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -204,10 +223,11 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
         self.init(rules: rules,
                   hysteresisC: c.value(.hysteresisC, default: 3),
                   minHoldSeconds: c.value(.minHoldSeconds, default: 15),
-                  rampUpSeconds: c.value(.rampUpSeconds, default: 6),
-                  rampDownSeconds: c.value(.rampDownSeconds, default: 20),
-                  releaseDelaySeconds: c.value(.releaseDelaySeconds, default: 10),
-                  usePercent: c.value(.usePercent, default: true))
+                  rampUpSeconds: c.value(.rampUpSeconds, default: Self.defaultRampUpSeconds),
+                  rampDownSeconds: c.value(.rampDownSeconds, default: Self.defaultRampDownSeconds),
+                  releaseDelaySeconds: c.value(.releaseDelaySeconds, default: Self.defaultReleaseDelaySeconds),
+                  usePercent: c.value(.usePercent, default: true),
+                  engageDelaySeconds: c.value(.engageDelaySeconds, default: Self.defaultEngageDelaySeconds))
     }
 
     public func normalized() -> BoostSettings {
@@ -215,9 +235,12 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
         copy.rules = copy.rules.map { $0.normalized() }
         copy.hysteresisC = sanitized(copy.hysteresisC, in: 0...20, fallback: 3)
         copy.minHoldSeconds = sanitized(copy.minHoldSeconds, in: 0...300, fallback: 15)
-        copy.rampUpSeconds = sanitized(copy.rampUpSeconds, in: 1...120, fallback: 6)
-        copy.rampDownSeconds = sanitized(copy.rampDownSeconds, in: 1...120, fallback: 20)
-        copy.releaseDelaySeconds = sanitized(copy.releaseDelaySeconds, in: 0...300, fallback: 10)
+        copy.rampUpSeconds = sanitized(copy.rampUpSeconds, in: 1...120, fallback: Self.defaultRampUpSeconds)
+        copy.rampDownSeconds = sanitized(copy.rampDownSeconds, in: 1...120, fallback: Self.defaultRampDownSeconds)
+        copy.releaseDelaySeconds = sanitized(copy.releaseDelaySeconds, in: 0...300,
+                                             fallback: Self.defaultReleaseDelaySeconds)
+        copy.engageDelaySeconds = sanitized(copy.engageDelaySeconds, in: Self.engageDelayRange,
+                                            fallback: Self.defaultEngageDelaySeconds)
         return copy
     }
 }
@@ -347,8 +370,15 @@ public struct FeedforwardSettings: Codable, Equatable, Hashable, Sendable {
     public var fastTauS: Double
     public var slowTauS: Double
 
-    public init(enabled: Bool = true, deadbandW: Double = 3, percentPerWatt: Double = 3,
-                maxPercent: Double = 60, fastTauS: Double = 2, slowTauS: Double = 30) {
+    /// Defaults ignore the power steps of a steady workload (LLM token generation swings SoC power
+    /// by several watts) and cap the boost well below the ceiling: feedforward only needs to get the
+    /// fans moving early, the temperature-driven demand does the rest.
+    public static let defaultDeadbandW: Double = 8
+    public static let defaultMaxPercent: Double = 30
+
+    public init(enabled: Bool = true, deadbandW: Double = FeedforwardSettings.defaultDeadbandW,
+                percentPerWatt: Double = 3, maxPercent: Double = FeedforwardSettings.defaultMaxPercent,
+                fastTauS: Double = 2, slowTauS: Double = 30) {
         self.enabled = enabled
         self.deadbandW = deadbandW
         self.percentPerWatt = percentPerWatt
@@ -364,18 +394,18 @@ public struct FeedforwardSettings: Codable, Equatable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(enabled: c.value(.enabled, default: true),
-                  deadbandW: c.value(.deadbandW, default: 3),
+                  deadbandW: c.value(.deadbandW, default: Self.defaultDeadbandW),
                   percentPerWatt: c.value(.percentPerWatt, default: 3),
-                  maxPercent: c.value(.maxPercent, default: 60),
+                  maxPercent: c.value(.maxPercent, default: Self.defaultMaxPercent),
                   fastTauS: c.value(.fastTauS, default: 2),
                   slowTauS: c.value(.slowTauS, default: 30))
     }
 
     public func normalized() -> FeedforwardSettings {
         var copy = self
-        copy.deadbandW = sanitized(copy.deadbandW, in: 0...30, fallback: 3)
+        copy.deadbandW = sanitized(copy.deadbandW, in: 0...30, fallback: Self.defaultDeadbandW)
         copy.percentPerWatt = sanitized(copy.percentPerWatt, in: 0...20, fallback: 3)
-        copy.maxPercent = sanitized(copy.maxPercent, in: 0...100, fallback: 60)
+        copy.maxPercent = sanitized(copy.maxPercent, in: 0...100, fallback: Self.defaultMaxPercent)
         copy.fastTauS = sanitized(copy.fastTauS, in: 0.5...30, fallback: 2)
         copy.slowTauS = sanitized(copy.slowTauS, in: 5...300, fallback: 30)
         copy.slowTauS = max(copy.slowTauS, 2 * copy.fastTauS)
@@ -425,7 +455,9 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
     public var linkFans: Bool
     public var boost: BoostSettings
     public var curve: CurveSettings
-    /// Target mode: the hottest CPU/GPU/SoC temperature to hold, in Celsius.
+    /// Target mode: the hottest CPU/GPU/SoC die temperature to hold, in Celsius. Measured on the
+    /// filtered sensors (raw hotspots count `HotSetRules.rawHotspotOffsetC` lower), which genuinely
+    /// run in the 90s under sustained load; the range therefore reaches up to 100 C.
     public var targetTempC: Double
     public var target: TargetSettings
     public var battery: BatterySettings
@@ -434,8 +466,8 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
     /// fan range). Sustained 100 % wears fans for little gain. Emergencies, Manual and Max ignore it.
     public var maxAutoPercent: Double
 
-    public static let defaultTargetTempC: Double = 80
-    public static let targetTempRange: ClosedRange<Double> = 50...90
+    public static let defaultTargetTempC: Double = 92
+    public static let targetTempRange: ClosedRange<Double> = 70...100
     public static let maxAutoPercentRange: ClosedRange<Double> = 40...100
 
     public init(perFan: [FanPolicy] = [], linkFans: Bool = true,

@@ -133,6 +133,8 @@ public struct HardwareOwnership: Equatable, Sendable {
     public var correctionTimes: [TimeInterval] = []
     /// The release to auto did not stick yet.
     public var releasePending = false
+    /// The last target written to the log at info level (see `FanWriter.logStepFraction`).
+    public var lastLoggedRPM: Double?
 }
 
 // MARK: - Writer
@@ -224,7 +226,7 @@ public final class FanWriter {
             return plan
         }
 
-        try engage(info, attempts: retry.modeAttempts, backoff: retry.modeBackoff)
+        let wroteMode = try engage(info, attempts: retry.modeAttempts, backoff: retry.modeBackoff)
         do {
             try writeTarget(info, rpm: plan.applied)
         } catch {
@@ -235,8 +237,25 @@ public final class FanWriter {
             throw error
         }
         owned[index]?.appliedRPM = plan.applied
-        HelperLog.info("fan \(index): target \(Int(plan.applied)) RPM (requested \(rpm), limits \(Int(plan.minRPM))...\(Int(plan.maxRPM)))")
+        let text = "fan \(index): target \(Int(plan.applied)) RPM (requested \(rpm), limits \(Int(plan.minRPM))...\(Int(plan.maxRPM)))"
+        if !wasOwned || wroteMode || isLogWorthy(fan: index, rpm: plan.applied, span: plan.maxRPM - plan.minRPM) {
+            HelperLog.info(text)
+            owned[index]?.lastLoggedRPM = plan.applied
+        } else {
+            HelperLog.debug(text)
+        }
         return plan
+    }
+
+    /// A client ramp retargets every second; logging each step filled the log with hundreds of lines
+    /// per minute that say nothing an incident review needs. A target is logged when it is at least
+    /// this fraction of the fan's range away from the last LOGGED one (so a slow ramp still shows up
+    /// every few percent), on takeover and whenever the mode had to be (re)written.
+    public static let logStepFraction = 0.02
+
+    private func isLogWorthy(fan index: Int, rpm: Double, span: Double) -> Bool {
+        guard let logged = owned[index]?.lastLoggedRPM else { return true }
+        return abs(rpm - logged) >= Self.logStepFraction * max(span, 1)
     }
 
     /// Retargets a fan that is already ours.
@@ -502,7 +521,9 @@ public final class FanWriter {
 
     /// Steps 0, 2, 3 of the takeover sequence. Creates the ownership record (capturing the original
     /// values) before the first write. Releases the fan again if it was new and the mode would not stick.
-    private func engage(_ info: FanInfo, attempts: Int, backoff: TimeInterval) throws {
+    /// - Returns: true if the mode byte had to be written (a new takeover, or the OS had reverted it).
+    @discardableResult
+    private func engage(_ info: FanInfo, attempts: Int, backoff: TimeInterval) throws -> Bool {
         let index = info.index
         let isNew = owned[index] == nil
         if isNew {
@@ -517,7 +538,7 @@ public final class FanWriter {
             }
             owned[index] = record
         } else if FanKeyReader.mode(smc: smc, fan: info) == 1 {
-            return   // already ours and still manual: skip the mode write
+            return false   // already ours and still manual: skip the mode write
         }
 
         // 2. Older M-series: unlock test mode first (best effort; the mode write is what decides).
@@ -534,6 +555,7 @@ public final class FanWriter {
             if isNew { _ = release(fan: index, reason: "mode_rejected") }
             throw FanWriterError.modeRejected(fan: index, detail: failure)
         }
+        return true
     }
 
     private func setFtst(_ info: FanInfo) {

@@ -59,13 +59,18 @@ public final class SensorEngine: @unchecked Sendable {
     private var plan = SensorPlan(sensors: [], catalogModel: nil)
     private var prepared = false
     private var sessionMax: [String: Double] = [:]
-    /// Last valid value of each sensor and when it was read, for `missingHoldSeconds`.
-    private var lastValid: [String: (value: Double, at: Date)] = [:]
+    /// Last valid value of each sensor and when it was read (monotonic seconds, see `uptime`), for
+    /// `missingHoldSeconds`.
+    private var lastValid: [String: (value: Double, at: TimeInterval)] = [:]
+    /// Monotonic clock for the hold. Wall-clock time can step (NTP, the user, wake) and a step
+    /// forward would cut the hold short while a step back would extend it indefinitely.
+    private let uptime: @Sendable () -> TimeInterval
 
     /// A sensor with no live reading (missing, a parked-core placeholder, or too cold to be real)
     /// keeps showing its last valid value for this long before it turns N/A. Apple Silicon parks idle
     /// CPU clusters (the M4 Pro swaps its two P-clusters about every second). Readings above the valid
-    /// range are never held: a hot invalid reading must stay visible to the failsafe.
+    /// range are never held: a hot invalid reading must stay visible to the failsafe. A held reading
+    /// is marked `held`, so safety logic can treat it as missing.
     public static let missingHoldSeconds: TimeInterval = 10
     private var sequence = 0
     private var lastError: String?
@@ -85,9 +90,11 @@ public final class SensorEngine: @unchecked Sendable {
     public init(smc: SMCClient,
                 hardware: HardwareInfo = .current(),
                 policy: PollingPolicy = PollingPolicy(),
+                uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                 hidProvider: @escaping HIDProvider = { HIDSensorReader.read(keeping: $0) }) {
         self.hardware = hardware
         self.policy = policy
+        self.uptime = uptime
         self.hidProvider = hidProvider
         self.smcReader = SMCSensorReader(smc: smc)
         self.fanReader = FanReader(smc: smc, model: hardware.model)
@@ -186,9 +193,12 @@ public final class SensorEngine: @unchecked Sendable {
     /// failed preparation yields an empty snapshot and sets `lastErrorDescription`.
     ///
     /// Which sensors are read from hardware this time follows `pollingPolicy`; pass `full: true` to
-    /// read everything (for example when the "show all" list is opened).
-    public func refresh(now: Date = Date(), full: Bool = false) -> SensorSnapshot {
+    /// read everything (for example when the "show all" list is opened). `uptime` overrides the
+    /// monotonic clock used for the missing-value hold (tests).
+    public func refresh(now: Date = Date(), uptime explicitUptime: TimeInterval? = nil,
+                        full: Bool = false) -> SensorSnapshot {
         lock.lock(); defer { lock.unlock() }
+        let monotonic = explicitUptime ?? uptime()
         if !prepared {
             do { try prepare() } catch { lastError = "\(error)" }
         }
@@ -223,8 +233,9 @@ public final class SensorEngine: @unchecked Sendable {
             case .hid: raw = hidValues[sensor.key]
             }
             guard let raw, !raw.isNaN, raw >= Constants.minValidTempC else {
-                if let held = lastValid[sensor.id], now.timeIntervalSince(held.at) <= Self.missingHoldSeconds {
-                    readings.append(SensorReading(sensor: sensor, value: held.value, valid: true))
+                if let held = lastValid[sensor.id], monotonic - held.at <= Self.missingHoldSeconds,
+                   monotonic >= held.at {
+                    readings.append(SensorReading(sensor: sensor, value: held.value, valid: true, held: true))
                 } else {
                     readings.append(.unavailable(sensor))
                 }
@@ -236,7 +247,7 @@ public final class SensorEngine: @unchecked Sendable {
             readings.append(SensorReading(sensor: sensor, value: raw, valid: valid))
             if valid {
                 sessionMax[sensor.id] = max(sessionMax[sensor.id] ?? -.infinity, raw)
-                lastValid[sensor.id] = (raw, now)
+                lastValid[sensor.id] = (raw, monotonic)
             }
         }
 
@@ -250,7 +261,8 @@ public final class SensorEngine: @unchecked Sendable {
         return SensorSnapshot(sequence: sequence,
                               timestamp: now,
                               readings: readings,
-                              aggregates: SensorAggregates.compute(from: readings),
+                              aggregates: SensorAggregates.compute(from: readings,
+                                                                   shiftRawHotspots: hardware.isAppleSilicon),
                               fanInfos: fanReader.fans,
                               fans: fanReadings,
                               sessionMax: sessionMax,

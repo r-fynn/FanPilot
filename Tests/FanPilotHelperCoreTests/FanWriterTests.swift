@@ -872,4 +872,30 @@ final class FanWriterTests: XCTestCase {
         XCTAssertEqual(FanKeyReader.rpmText(1e30), "1000000000000000019884624838656")
         XCTAssertEqual(FanKeyReader.rpmText(.nan), "invalid")
     }
+
+    // MARK: Log volume
+
+    func testSmallRetargetsAreLoggedAtDebugOnly() throws {
+        let smc = MockSMC.appleSilicon()
+        let (writer, _) = makeWriter(smc)
+        try writer.takeover(fan: 0, rpm: 3000)
+        XCTAssertTrue(logs.contains(.info, "fan 0: target 3000 RPM"), "a takeover is always logged")
+        // Range 1350...5349: 2 % is 80 RPM, measured from the last LOGGED target.
+        for rpm in [3030.0, 3060, 3075] { try writer.takeover(fan: 0, rpm: rpm) }
+        XCTAssertFalse(logs.contains(.info, "target 3030 RPM"))
+        XCTAssertTrue(logs.contains(.debug, "target 3075 RPM"))
+        try writer.takeover(fan: 0, rpm: 3080)
+        XCTAssertTrue(logs.contains(.info, "fan 0: target 3080 RPM"), "a creeping ramp still shows up every 2 %")
+
+        // The OS reverted the mode: the rewrite is logged whatever the step.
+        smc.setUInt8("F0md", 0, attributes: 0xD0)
+        try writer.takeover(fan: 0, rpm: 3090)
+        XCTAssertTrue(logs.contains(.info, "fan 0: target 3090 RPM"))
+
+        // Release lines are never thinned; a later takeover logs again.
+        writer.release(fan: 0, reason: "test")
+        XCTAssertTrue(logs.contains(.info, "releasing to auto (test)"))
+        try writer.takeover(fan: 0, rpm: 3100)
+        XCTAssertTrue(logs.contains(.info, "fan 0: target 3100 RPM"))
+    }
 }

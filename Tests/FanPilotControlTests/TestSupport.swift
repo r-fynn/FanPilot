@@ -39,11 +39,18 @@ func makeRule(_ limit: Double, _ percent: Int, fan: Int? = nil, source: PowerSou
               fanIndex: fan, powerSource: source)
 }
 
+/// Boost settings with the original fast timing (6 s up, 20 s down, 10 s release, no engage delay)
+/// most tests were written against. The shipped defaults are slower (`BoostSettings()`), and the
+/// tests that are about them say so.
 func makeBoost(_ rules: [BoostRule], hysteresis: Double = 3, hold: Double = 15, usePercent: Bool = true,
-               up: Double = 6, down: Double = 20, release: Double = 10) -> BoostSettings {
+               up: Double = 6, down: Double = 20, release: Double = 10, engage: Double = 0) -> BoostSettings {
     BoostSettings(rules: rules, hysteresisC: hysteresis, minHoldSeconds: hold, rampUpSeconds: up,
-                  rampDownSeconds: down, releaseDelaySeconds: release, usePercent: usePercent)
+                  rampDownSeconds: down, releaseDelaySeconds: release, usePercent: usePercent,
+                  engageDelaySeconds: engage)
 }
+
+/// `makeBoost` with the default rules.
+let fastBoost = makeBoost(BoostSettings.defaultRules)
 
 func temp(_ celsius: Double, at time: TimeInterval = 0) -> TemperatureInputs {
     .uniform(celsius, sampledAt: time)
@@ -94,7 +101,7 @@ struct Harness {
     }
 }
 
-func policy(mode: ControlMode, boost: BoostSettings = BoostSettings(), fanCount: Int = 2,
+func policy(mode: ControlMode, boost: BoostSettings = fastBoost, fanCount: Int = 2,
             linkFans: Bool = true) -> Policy {
     var p = Policy(linkFans: linkFans, boost: boost)
     p.setMode(mode, fanCount: fanCount)

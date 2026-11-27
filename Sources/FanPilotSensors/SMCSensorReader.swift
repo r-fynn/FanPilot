@@ -106,12 +106,20 @@ public final class SMCSensorReader: @unchecked Sendable {
               let number = value.numericValue, number.isFinite else { return nil }
         // Apple Silicon parks idle CPU clusters (M4 Pro swaps its two P-clusters every second or
         // so); a parked core's `flt` key then reads exactly 2.2 or 40.0. NaN marks "present, no
-        // live reading" so a parked core is N/A rather than a fake 40 C or a vanished sensor.
-        if value.info.type == .flt, Self.isParkedSentinel(Float(number)) { return .nan }
+        // live reading" so a parked core is N/A rather than a fake 40 C or a vanished sensor. Only
+        // the CPU core families do this: battery keys read on a 0.1 C grid, where 40.0 is a real
+        // (and worth knowing) temperature.
+        if value.info.type == .flt, Self.mayPark(key), Self.isParkedSentinel(Float(number)) { return .nan }
         return number
     }
 
     static func isParkedSentinel(_ value: Float) -> Bool { value == 2.2 || value == 40 }
+
+    /// CPU core key families (`Tp??` performance, `Te??` efficiency), the only ones that park.
+    static func mayPark(_ key: FourCC) -> Bool {
+        let name = key.string
+        return name.hasPrefix("Tp") || name.hasPrefix("Te")
+    }
 
     /// Reads many keys in one pass. Unreadable keys are absent from the result.
     public func readValues(_ keys: [FourCC]) -> [FourCC: Double] {

@@ -151,6 +151,36 @@ final class HardwareSelfTestTests: XCTestCase {
         XCTAssertTrue(smc.writes.isEmpty)
     }
 
+    func testBusyStepBHoldsTheCurrentSpeedInsteadOfAnEmptyManualMode() {
+        let smc = respondingFan()
+        smc.setFloat("F0Ac", 3500)
+        let report = run(smc, hot: StubHotSet(92), settings: busy(75))
+        XCTAssertTrue(report.passed, report.verdict)
+        // Step (b) writes the speed the system had chosen with the mode switch; (c) then the test target.
+        XCTAssertEqual(smc.writes(to: "F0Tg").first, f(3500))
+        XCTAssertEqual(Array(smc.writtenKeys.prefix(2)), ["F0md", "F0Tg"], "never manual mode alone while warm")
+    }
+
+    func testBusyStepBWatchesTheTemperature() {
+        let smc = respondingFan()
+        smc.setFloat("F0Ac", 3500)
+        let hot = StubHotSet(92)
+        let report = run(smc, hot: hot, settings: busy(75), onSleep: { if $0 == 2 { hot.set(100) } })
+        XCTAssertFalse(report.passed)
+        XCTAssertTrue(report.verdict.contains("too hot"), report.verdict)
+        XCTAssertFalse(smc.writes(to: "F0Tg").contains(f(4349)), "aborted in (b): the spin target was never written")
+        XCTAssertEqual(smc.byte("F0md"), 0)
+    }
+
+    func testIdleStepBStillTestsManualModeAlone() {
+        let smc = respondingFan()
+        let hot = StubHotSet(45)
+        let report = run(smc, hot: hot, onSleep: { if $0 == 2 { hot.set(95) } })
+        XCTAssertFalse(report.passed, "the temperature is watched in (b) on an idle machine too")
+        XCTAssertEqual(smc.writtenKeys.first, "F0md")
+        XCTAssertFalse(smc.writes(to: "F0Tg").contains(f(1750)))
+    }
+
     func testBusyTestStillAbortsAtTheFailsafeCeiling() {
         let smc = respondingFan()
         smc.setFloat("F0Ac", 3500)
