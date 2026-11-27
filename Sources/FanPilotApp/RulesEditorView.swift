@@ -226,6 +226,8 @@ private struct RuleRow: View {
 /// Ramp times, hysteresis and the Auto Boost / Auto Max switch (Fan pane).
 struct BoostOptionsView: View {
     @EnvironmentObject var model: AppModel
+    /// In Settings the ramp times and the hand-back delay live under Smart Cooling.
+    var inSettings = false
 
     var body: some View {
         let boost = model.settings.policy.boost
@@ -237,14 +239,18 @@ struct BoostOptionsView: View {
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
-            SecondsSlider(title: "Speed up over", value: boost.rampUpSeconds, range: 1...120,
-                          help: "How long the fans take to reach a higher speed.") { v in model.updateBoost { $0.rampUpSeconds = v } }
-            SecondsSlider(title: "Slow down over", value: boost.rampDownSeconds, range: 1...120,
-                          help: "How long the fans take to come back down. Longer avoids fans pumping up and down.") { v in model.updateBoost { $0.rampDownSeconds = v } }
+            if !inSettings {
+                SecondsSlider(title: "Speed up over", value: boost.rampUpSeconds, range: 1...120,
+                              help: "How long the fans take to reach a higher speed.") { v in model.updateBoost { $0.rampUpSeconds = v } }
+                SecondsSlider(title: "Slow down over", value: boost.rampDownSeconds, range: 1...120,
+                              help: "How long the fans take to come back down. Longer avoids fans pumping up and down.") { v in model.updateBoost { $0.rampDownSeconds = v } }
+            }
             SecondsSlider(title: "Hold each rule for at least", value: boost.minHoldSeconds, range: 0...120,
                           help: "A rule that fired stays active at least this long.") { v in model.updateBoost { $0.minHoldSeconds = v } }
-            SecondsSlider(title: "Return to system control after", value: boost.releaseDelaySeconds, range: 0...120,
-                          help: "Once no rule is active and the fans are back at their minimum.") { v in model.updateBoost { $0.releaseDelaySeconds = v } }
+            if !inSettings {
+                SecondsSlider(title: "Return to system control after", value: boost.releaseDelaySeconds, range: 0...120,
+                              help: "Once no rule is active and the fans are back at their minimum.") { v in model.updateBoost { $0.releaseDelaySeconds = v } }
+            }
             HStack {
                 Text("Rules release at")
                 let unit = model.temperatureUnit
@@ -260,7 +266,7 @@ struct BoostOptionsView: View {
     }
 }
 
-private struct SecondsSlider: View {
+struct SecondsSlider: View {
     var title: String
     var value: Double
     var range: ClosedRange<Double>

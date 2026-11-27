@@ -75,7 +75,11 @@ extension AppModel {
         logger.log(snapshot: new, diagnostics: diagnostics,
                    cooling: CSVLogger.Cooling(power: socPower, batteryC: temps.battery,
                                               batteryPercent: lastOutput?.batteryPercent,
-                                              feedforwardPercent: lastOutput?.feedforwardPercent))
+                                              feedforwardPercent: lastOutput?.feedforwardPercent,
+                                              mode: controlMode?.rawValue ?? (hasFans ? "mixed" : ""),
+                                              commandedPercent: commandedPercent, driver: csvDriver,
+                                              failsafeActive: helper.failsafe.active,
+                                              failsafeSensor: helper.failsafe.active ? failsafeSensorName(helper.failsafe.sensor) : ""))
 
         snapshotCounter += 1
         if snapshotCounter == 1 || snapshotCounter % 5 == 0 { refreshDiagnostics() }

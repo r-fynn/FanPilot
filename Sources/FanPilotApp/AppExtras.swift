@@ -25,12 +25,14 @@ struct AppExtras: Codable, Equatable {
     var listAllMenuSensors: Bool = true
     /// Rules shown on this tab of the Auto Boost editor.
     var rulesTabIsBattery: Bool = false
+    /// Offer Max, Boost and Target in the mode picker (Settings > Fans > Advanced).
+    var showAllModes: Bool = false
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
         case logIntervalSecs, logDiagnostics, logFolderPath, activeArea, expandedMenuAreas
-        case skipHelperPrompt, settingsPane, rulesTabIsBattery, listAllMenuSensors
+        case skipHelperPrompt, settingsPane, rulesTabIsBattery, listAllMenuSensors, showAllModes
     }
 
     init(from decoder: Decoder) throws {
@@ -45,6 +47,7 @@ struct AppExtras: Codable, Equatable {
         settingsPane = (try? c.decodeIfPresent(String.self, forKey: .settingsPane)) ?? d.settingsPane
         rulesTabIsBattery = (try? c.decodeIfPresent(Bool.self, forKey: .rulesTabIsBattery)) ?? d.rulesTabIsBattery
         listAllMenuSensors = (try? c.decodeIfPresent(Bool.self, forKey: .listAllMenuSensors)) ?? d.listAllMenuSensors
+        showAllModes = (try? c.decodeIfPresent(Bool.self, forKey: .showAllModes)) ?? d.showAllModes
         logIntervalSecs = max(1, min(logIntervalSecs, 3600))
     }
 

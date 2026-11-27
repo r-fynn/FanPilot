@@ -124,7 +124,7 @@ private struct SensorTableRow: View {
                 Text(reading.sensor.name).lineLimit(1)
             }
             .frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
-            .foregroundStyle(reading.valid ? .primary : .secondary)
+            .foregroundStyle(reading.valid && !model.isParked(reading) ? .primary : .secondary)
             if showDetails {
                 Text(reading.sensor.key).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                     .frame(width: 80, alignment: .leading)
@@ -133,9 +133,9 @@ private struct SensorTableRow: View {
                 Text(Fmt.temperature(max, unit: model.temperatureUnit)).font(.system(size: 11)).foregroundStyle(.secondary)
                     .monospacedDigit().frame(width: 56, alignment: .trailing)
             }
-            Text(Fmt.temperature(reading.valid ? reading.value : nil, unit: model.temperatureUnit))
+            Text(model.isParked(reading) ? "parked" : Fmt.temperature(reading.valid ? reading.value : nil, unit: model.temperatureUnit))
                 .monospacedDigit().frame(width: 56, alignment: .trailing)
-                .foregroundStyle(reading.valid ? .primary : .secondary)
+                .foregroundStyle(reading.valid && !model.isParked(reading) ? .primary : .secondary)
             LevelBar.temperature(reading.valid ? reading.value : nil, alerts: model.settings.alerts, sessionMax: max)
                 .frame(minWidth: 120, maxWidth: .infinity)
                 .help(max.map { "Maximum Recorded Temperature: \(Fmt.temperature($0, unit: model.temperatureUnit))" } ?? "")

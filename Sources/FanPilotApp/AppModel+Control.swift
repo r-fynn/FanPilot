@@ -44,13 +44,8 @@ extension AppModel {
             let wasActive = helper.failsafe.active
             helper.status = status
             if status.failsafe.active, !wasActive {
-                if status.failsafe.isBlind {
-                    postNotice("The helper cannot read any temperature, so it returned the fans to system control. FanPilot resumes when readings are back.",
-                               kind: .warning, dismissAfter: 20)
-                } else {
-                    postNotice("Safety failsafe: the helper forced the fans to maximum because a sensor got too hot. Manual control resumes when it cools down.",
-                               kind: .warning, dismissAfter: 20)
-                }
+                // The persistent banner in the menu and the window says it; no second notice.
+                if !status.failsafe.isBlind { history.recordSafetyTrip() }
                 notifyFailsafe(status.failsafe)
             }
             if wasActive, !status.failsafe.active {
@@ -271,6 +266,7 @@ extension AppModel {
         if !commands.isEmpty { client.apply(commands) }
 
         updateTargetUnreachable(output: output, infos: infos, now: now)
+        recordHistory()
 
         if output != lastOutput {
             let overridingBefore = isOverriding

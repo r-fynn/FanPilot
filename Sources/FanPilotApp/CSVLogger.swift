@@ -6,7 +6,7 @@ import Foundation
 ///
 /// Default folder `~/Library/Logs/FanPilot`. Columns: `Date,Time`, one per sensor outside the
 /// "Other" group, `CPU Average`, `Computer Average`, one per fan plus `Fan Average`, and optionally
-/// the diagnostics. If the set of columns changes between sessions the old file is renamed and a new
+/// the diagnostics, then smart-cooling and control columns. If the set of columns changes between sessions the old file is renamed and a new
 /// one with the new header begins, so a CSV never mixes layouts. All file work happens on a private
 /// queue; `log` is cheap to call from the main thread.
 final class CSVLogger: @unchecked Sendable {
@@ -24,6 +24,12 @@ final class CSVLogger: @unchecked Sendable {
         var batteryC: Double?
         var batteryPercent: Double?
         var feedforwardPercent: Double?
+        /// Control mode (`curve`, `manual`, ... or `mixed`), the fastest fan's commanded speed and what decided it.
+        var mode: String = ""
+        var commandedPercent: Double?
+        var driver: String = ""
+        var failsafeActive = false
+        var failsafeSensor: String = ""
     }
 
     static var defaultFolder: URL {
@@ -126,6 +132,10 @@ final class CSVLogger: @unchecked Sendable {
         values += [fixed(cooling.power?.socW, "%.2f"), fixed(cooling.power?.gpuW, "%.2f"), fixed(cooling.power?.cpuW, "%.2f"),
                    fixed(cooling.batteryC.map { unit.convert(fromCelsius: $0) }, "%.1f"),
                    fixed(cooling.batteryPercent, "%.0f"), fixed(cooling.feedforwardPercent, "%.0f")]
+        // Control columns after those, again so earlier columns keep their positions.
+        names += ["Mode", "Commanded (%)", "Driver", "Failsafe Active", "Failsafe Sensor"]
+        values += [cooling.mode, fixed(cooling.commandedPercent, "%.0f"), cooling.driver,
+                   cooling.failsafeActive ? "1" : "0", cooling.failsafeSensor]
 
         let header = (["Date", "Time"] + names).map(Self.csvEscape).joined(separator: ",")
         let row = ([Self.dateString(now, iso: options.settings.useISO8601Dates), Self.timeString(now)] + values)
