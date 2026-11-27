@@ -74,3 +74,36 @@ public enum AppVersion {
         return a.lexicographicallyPrecedes(b) == false && a != b
     }
 }
+
+/// Fork: what upstream `main` has gained since the commit a build is based on (pure parsing, no
+/// network). Releases alone miss fixes pushed between releases, so the updater compares commits.
+public struct UpstreamChanges: Equatable, Sendable {
+    /// Info.plist key that scripts/build_app.sh fills with `git merge-base HEAD upstream/main`.
+    public static let baseInfoKey = "FanPilotUpstreamBase"
+
+    public var newCommits: Int
+    /// First line of each new commit message, newest first (GitHub caps the list at 250).
+    public var subjects: [String]
+    public var pageURL: URL?
+
+    public init(newCommits: Int, subjects: [String], pageURL: URL?) {
+        self.newCommits = newCommits
+        self.subjects = subjects
+        self.pageURL = pageURL
+    }
+
+    /// `GET /repos/zyvren/FanPilot/compare/<base>...main`. Nil unless `base` looks like a commit hash.
+    public static func compareAPI(base: String) -> URL? {
+        guard (7...40).contains(base.count), base.allSatisfy(\.isHexDigit) else { return nil }
+        return URL(string: "https://api.github.com/repos/zyvren/FanPilot/compare/\(base)...main")
+    }
+
+    public static func parse(_ data: Data) throws -> UpstreamChanges {
+        struct Commit: Decodable { struct Inner: Decodable { var message: String }; var commit: Inner }
+        struct Compare: Decodable { var ahead_by: Int; var html_url: String?; var commits: [Commit] }
+        guard let compare = try? JSONDecoder().decode(Compare.self, from: data) else { throw ReleaseInfo.ParseError.malformed }
+        let subjects = compare.commits.reversed().map { String($0.commit.message.prefix { $0 != "\n" }) }
+        return UpstreamChanges(newCommits: compare.ahead_by, subjects: subjects,
+                               pageURL: compare.html_url.flatMap(URL.init(string:)))
+    }
+}

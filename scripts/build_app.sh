@@ -75,6 +75,15 @@ chmod 0755 "$HELPER_DIR/install_helper.sh" "$HELPER_DIR/uninstall_helper.sh" \
 sed -e "s|@VERSION@|$VERSION|g" -e "s|@BUILD@|$BUILD_NUMBER|g" \
     "$SCRIPT_DIR/Info.plist" > "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null || die "Info.plist is invalid"
+# Fork: record the upstream commit this build is based on, so "Check for Updates" can list what
+# upstream main gained since. Needs a remote named "upstream" (git remote add upstream
+# https://github.com/zyvren/FanPilot.git); without one the app falls back to comparing releases.
+if UPSTREAM_BASE="$(git -C "$ROOT" merge-base HEAD upstream/main 2>/dev/null)"; then
+    /usr/libexec/PlistBuddy -c "Add :FanPilotUpstreamBase string $UPSTREAM_BASE" "$APP/Contents/Info.plist"
+    info "upstream base $(printf %.7s "$UPSTREAM_BASE")"
+else
+    info "no upstream/main remote branch: the app will compare releases only"
+fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # --- 3. Icon (optional: a missing icon must not stop the build).

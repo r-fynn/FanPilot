@@ -14,14 +14,28 @@ import Foundation
 enum Updater {
     private static var busy = false
 
-    /// Fork: this only reports whether upstream (zyvren/FanPilot) has a newer release. Installing it
-    /// would replace the fork's changes, so the upstream release is merged by hand and rebuilt.
+    /// Fork: this only reports what upstream (zyvren/FanPilot) has that this build lacks; installing
+    /// upstream's release would replace the fork's changes, so upstream is merged by hand and rebuilt.
+    /// With the upstream base commit recorded by scripts/build_app.sh it compares commits on `main`
+    /// (catching fixes pushed between releases); without it, it falls back to the latest release.
     static func checkForUpdates() {
         guard !busy else { return }
         busy = true
         Task {
             defer { busy = false }
             do {
+                if let base = Bundle.main.object(forInfoDictionaryKey: UpstreamChanges.baseInfoKey) as? String,
+                   let url = UpstreamChanges.compareAPI(base: base) {
+                    let changes = try UpstreamChanges.parse(try await fetch(url))
+                    guard changes.newCommits > 0 else {
+                        alert("Upstream has not moved", "This build includes everything on upstream main (base \(base.prefix(7))).")
+                        return
+                    }
+                    if offer(changes, base: base) == .alertFirstButtonReturn, let page = changes.pageURL {
+                        NSWorkspace.shared.open(page)
+                    }
+                    return
+                }
                 let release = try await latestRelease()
                 guard AppVersion.isNewer(release.version, than: Credits.version) else {
                     alert("Upstream has not moved", "This fork is based on \(Credits.version), upstream's latest release.")
@@ -38,13 +52,30 @@ enum Updater {
 
     // MARK: Steps
 
-    private static func latestRelease() async throws -> ReleaseInfo {
-        var request = URLRequest(url: ReleaseInfo.latestAPI)
+    private static func fetch(_ url: URL) async throws -> Data {
+        var request = URLRequest(url: url)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("FanPilot/\(Credits.version)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         try expectOK(response)
-        return try ReleaseInfo.parse(data)
+        return data
+    }
+
+    private static func latestRelease() async throws -> ReleaseInfo {
+        try ReleaseInfo.parse(try await fetch(ReleaseInfo.latestAPI))
+    }
+
+    private static func offer(_ changes: UpstreamChanges, base: String) -> NSApplication.ModalResponse {
+        let alert = NSAlert()
+        alert.messageText = "Upstream main has \(changes.newCommits) new commit\(changes.newCommits == 1 ? "" : "s")"
+        let shown = changes.subjects.prefix(12).map { "\u{2022} \($0)" }.joined(separator: "\n")
+        let more = changes.subjects.count > 12 ? "\n\u{2026} and \(changes.subjects.count - 12) more" : ""
+        alert.informativeText = "Since this build's base \(base.prefix(7)). Merge by hand, then rebuild:\n"
+            + "git fetch upstream && git merge upstream/main\n\n\(shown)\(more)"
+        alert.addButton(withTitle: "Compare on GitHub")
+        alert.addButton(withTitle: "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal()
     }
 
     private static func offer(_ release: ReleaseInfo) -> NSApplication.ModalResponse {

@@ -11,6 +11,26 @@ final class UpdateTests: XCTestCase {
         return Data("{\"tag_name\":\"\(tag)\",\"body\":\"Notes\",\"html_url\":\"https://github.com/zyvren/FanPilot/releases/tag/\(tag)\",\"assets\":[\(items)]}".utf8)
     }
 
+    func testParsesUpstreamCommitsSinceTheBase() throws {
+        let body = """
+        {"ahead_by": 2, "html_url": "https://github.com/zyvren/FanPilot/compare/4ce0fcc...main",
+         "commits": [{"commit": {"message": "Older fix\\n\\nDetails"}}, {"commit": {"message": "Newest"}}]}
+        """
+        let changes = try UpstreamChanges.parse(Data(body.utf8))
+        XCTAssertEqual(changes.newCommits, 2)
+        XCTAssertEqual(changes.subjects, ["Newest", "Older fix"], "newest first, first line only")
+        XCTAssertEqual(changes.pageURL?.absoluteString, "https://github.com/zyvren/FanPilot/compare/4ce0fcc...main")
+        XCTAssertEqual(try UpstreamChanges.parse(Data(#"{"ahead_by":0,"commits":[]}"#.utf8)).newCommits, 0)
+        XCTAssertThrowsError(try UpstreamChanges.parse(Data("{}".utf8)))
+    }
+
+    func testCompareURLOnlyForACommitHash() {
+        XCTAssertEqual(UpstreamChanges.compareAPI(base: "4ce0fcc1b670a9f2143237144670b816a0725c17")?.absoluteString,
+                       "https://api.github.com/repos/zyvren/FanPilot/compare/4ce0fcc1b670a9f2143237144670b816a0725c17...main")
+        XCTAssertNil(UpstreamChanges.compareAPI(base: ""))
+        XCTAssertNil(UpstreamChanges.compareAPI(base: "main/../x"))
+    }
+
     func testParsesTheLatestRelease() throws {
         let info = try ReleaseInfo.parse(json())
         XCTAssertEqual(info.version, "1.1")
