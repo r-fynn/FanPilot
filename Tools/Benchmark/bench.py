@@ -345,6 +345,23 @@ def cooldown(ctl, args):
         time.sleep(min(5, max(0.2, args.cooldown_max - waited)))
 
 
+def prewarm(ctl, args):
+    """Run the load until macOS spins the fans. On Apple Silicon an idle-stopped fan reads mode 3 and
+    the FanPilot helper refuses to take it over in that state (it raced the firmware once), so a fixed
+    level can only be applied once macOS has the fans spinning. Returns True when ready."""
+    deadline = time.time() + args.prewarm_max
+    while True:
+        try:
+            if all(f.get("mode") != 3 for f in read_fans(ctl)):
+                return True
+        except Exception as e:
+            log(f"fan read failed during prewarm: {e}")
+        if time.time() >= deadline:
+            return False
+        log("fans stopped by macOS (mode 3): warming up with load")
+        run_load(args, time.time(), time.time() + 10)
+
+
 def run_config(ctl, args, cfg):
     """Returns (start_temp, sampler, requests, t0, problem); problem is None for a valid run."""
     holder = power = sampler = None
@@ -353,6 +370,8 @@ def run_config(ctl, args, cfg):
         start_temp = cooldown(ctl, args)
         log(f"start hot set: {start_temp}")
         if cfg != "auto":
+            if not prewarm(ctl, args):
+                raise RuntimeError(f"fans stayed stopped by macOS for {args.prewarm_max:.0f} s; cannot apply {cfg}%")
             holder = start_holder(ctl, cfg, args.duration + HOLD_MARGIN)
         power = PowerReader(ctl, args.sample_interval)
         power.start()
@@ -659,6 +678,12 @@ def run_calibrate(args):
         sampler.start()
         load = threading.Thread(target=load_main, daemon=True)
         load.start()
+        # The load is already running; wait for macOS to spin idle-stopped fans (mode 3) first.
+        deadline = time.time() + args.prewarm_max
+        while not all(f.get("mode") != 3 for f in read_fans(ctl)):
+            if time.time() >= deadline:
+                raise RuntimeError(f"fans stayed stopped by macOS for {args.prewarm_max:.0f} s")
+            time.sleep(2)
         for lvl in levels:
             stop_holder(holder)
             holder = start_holder(ctl, lvl, args.cal_max + HOLD_MARGIN)
@@ -918,6 +943,8 @@ def parse_args(argv=None):
     p.add_argument("--duration", type=float, default=480, help="load seconds per config")
     p.add_argument("--start-temp", type=float, default=70, help="cool down to this failsafe hot-set C")
     p.add_argument("--cooldown-max", type=float, default=300)
+    p.add_argument("--prewarm-max", type=float, default=180,
+                   help="max seconds of load to wait for macOS to spin the fans before a fixed level")
     p.add_argument("--sample-interval", type=float, default=2)
     p.add_argument("--n-predict", type=int, default=512)
     p.add_argument("--seed", type=int, default=42)
