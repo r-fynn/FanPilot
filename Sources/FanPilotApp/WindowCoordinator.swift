@@ -94,10 +94,10 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
-        // The Overview stacks fixed-height blocks (page picker, Fans, Diagnostics, about 365 pt); the sensor
+        // The Overview stacks fixed-height blocks (page picker, Fans, Diagnostics, about 365 pt, plus the 160 pt history strip); the sensor
         // table gets what is left, so the minimum must leave it room for a few rows plus a banner.
         window.contentMinSize = NSSize(width: 600, height: AppWindowMetrics.minContentHeight)
-        window.setContentSize(NSSize(width: 900, height: 700))
+        window.setContentSize(NSSize(width: 900, height: 840))
         window.delegate = self
         window.identifier = NSUserInterfaceItemIdentifier("FanPilotMainWindow")
         if !window.setFrameUsingName("FanPilotMainWindow") { window.center() }
@@ -302,5 +302,5 @@ enum AppWindowMetrics {
     /// The sensor list (sidebar + table with its header and footer) never gets smaller than this:
     /// about five rows between the 22 pt header and the 28 pt footer.
     static let minSensorAreaHeight: CGFloat = 170
-    static let minContentHeight: CGFloat = 580
+    static let minContentHeight: CGFloat = 760
 }
