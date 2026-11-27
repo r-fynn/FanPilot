@@ -62,10 +62,10 @@ public final class SensorEngine: @unchecked Sendable {
     /// Last valid value of each sensor and when it was read, for `missingHoldSeconds`.
     private var lastValid: [String: (value: Double, at: Date)] = [:]
 
-    /// A sensor with no reading at all keeps showing its last valid value for this long before it
-    /// turns N/A. Apple Silicon parks idle CPU clusters (the M4 Pro swaps its two P-clusters about
-    /// every second), and a parked core's key has no live value. Out-of-range values are never held:
-    /// a hot invalid reading must stay visible to the failsafe.
+    /// A sensor with no live reading (missing, a parked-core placeholder, or too cold to be real)
+    /// keeps showing its last valid value for this long before it turns N/A. Apple Silicon parks idle
+    /// CPU clusters (the M4 Pro swaps its two P-clusters about every second). Readings above the valid
+    /// range are never held: a hot invalid reading must stay visible to the failsafe.
     public static let missingHoldSeconds: TimeInterval = 10
     private var sequence = 0
     private var lastError: String?
@@ -222,7 +222,7 @@ public final class SensorEngine: @unchecked Sendable {
             case .smc: raw = smcValueCache[sensor.key]
             case .hid: raw = hidValues[sensor.key]
             }
-            guard let raw, !raw.isNaN else {
+            guard let raw, !raw.isNaN, raw >= Constants.minValidTempC else {
                 if let held = lastValid[sensor.id], now.timeIntervalSince(held.at) <= Self.missingHoldSeconds {
                     readings.append(SensorReading(sensor: sensor, value: held.value, valid: true))
                 } else {
