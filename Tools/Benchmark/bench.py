@@ -146,16 +146,18 @@ def check_not_held(ctl):
 CAL_ATTEMPTS = 3
 
 
+def failsafe_active(ctl):
+    try:
+        return bool((ctl.json("status", "--json").get("failsafe") or {}).get("active"))
+    except Exception:  # an old helper or the self-test's fake ctl: no failsafe report
+        return False
+
+
 def wait_failsafe_clear(ctl, limit=600):
     """Block while the helper's thermal failsafe holds the fans at maximum."""
     deadline = time.time() + limit
     logged = False
-    def active():
-        try:
-            return bool((ctl.json("status", "--json").get("failsafe") or {}).get("active"))
-        except Exception:  # an old helper or the self-test's fake ctl: no failsafe report
-            return False
-    while active():
+    while failsafe_active(ctl):
         if not logged:
             log("failsafe active (fans at maximum); waiting for it to clear")
             logged = True
@@ -320,9 +322,18 @@ def post_completion(url, model, prompt, n_predict, seed, timeout):
         return json.loads(r.read())
 
 
-def run_load(args, t0, deadline, stop=None):
+def rest_for(seconds, deadline, stop, duty, d0):
+    """Sleep in <=0.5 s slices; wake early on stop, the deadline or a duty change."""
+    until = min(time.time() + seconds, deadline)
+    while time.time() < until and not (stop and stop()) and duty() == d0:
+        time.sleep(min(0.5, until - time.time()))
+
+
+def run_load(args, t0, deadline, stop=None, duty=None, reqs=None):
+    """Request loop (appends to `reqs` if given). `duty` (optional callable -> fraction in (0,1]) duty-cycles the load: after a request
+    that took `busy` s the loop rests busy*(1-d)/d s. None or 1 means back-to-back requests."""
     prompt = build_prompt()
-    reqs, fails = [], 0
+    reqs, fails = ([] if reqs is None else reqs), 0
     while time.time() < deadline and not (stop and stop()):
         start = time.time()
         rec = {"start": round(start, 3), "start_elapsed": round(start - t0, 3), "ok": 0}
@@ -343,6 +354,9 @@ def run_load(args, t0, deadline, stop=None):
             time.sleep(1)
         rec["end"] = round(time.time(), 3)
         reqs.append(rec)
+        d = duty() if duty else 1.0
+        if d < 1.0:
+            rest_for((rec["end"] - start) * (1 - d) / d, deadline, stop, duty, d)
     return reqs
 
 
@@ -784,6 +798,249 @@ def run_calibrate(args):
     return table
 
 
+# ---------------------------------------------------------------- thermal map
+
+MAP_FIELDS = ["fan_pct", "duty_pct", "status", "settle_s", "soc_w", "hotset_c", "highest_c", "gpu_c", "cpu_c",
+              "battery_c", "fan_rpm", "tok_s"]
+MAP_SMOOTH_S = 10.0  # the early-stop check uses the hot-set mean over this many seconds
+
+
+def parse_pcts(text, what, lo, descending):
+    out = []
+    for c in text.split(","):
+        c = c.strip().rstrip("%")
+        if not (c.isdigit() and lo <= int(c) <= 100):
+            raise SystemExit(f"bad {what} '{c}' (use {lo}-100)")
+        out.append(int(c))
+    return sorted(set(out), reverse=descending)
+
+
+def read_ambient(ctl):
+    """Room-temperature proxy: mean of the palm-rest sensors (fans auto, machine idle)."""
+    try:
+        v = [s["celsius"] for s in ctl.json("sensors", "--json").get("sensors", [])
+             if s.get("area") == "palmRest" and s.get("valid") and _num(s.get("celsius"))]
+        return mean(v)
+    except Exception as e:
+        log(f"ambient read failed: {e}")
+        return None
+
+
+def map_row(fan, duty, status, rows, reqs, began, now, window):
+    w = [r for r in rows if r["t"] >= max(began, now - window)]
+    tps = [r["predicted_tps"] for r in list(reqs) if r.get("ok") and r["end"] >= now - window]
+    return {"fan_pct": fan, "duty_pct": duty, "status": status, "settle_s": round(now - began),
+            "soc_w": mean([r.get("soc") for r in w]), "hotset_c": mean([r.get("hotset") for r in w]),
+            "highest_c": mean([filtered_max(r) for r in w]), "gpu_c": mean([r.get("gpu_max") for r in w]),
+            "cpu_c": mean([r.get("highestCPU") for r in w]), "battery_c": mean([r.get("battery_max") for r in w]),
+            "fan_rpm": mean([r.get("fan_rpm_mean") for r in w]), "tok_s": mean(tps)}
+
+
+def fit_fans(table):
+    """Per fan level (>=2 settled/over rows with distinct watts): hotset_c = a + R * soc_w."""
+    fits = {}
+    for fan in sorted({r["fan_pct"] for r in table}):
+        pts = [(r["soc_w"], r["hotset_c"], r["tok_s"]) for r in table if r["fan_pct"] == fan
+               and r["status"] in ("settled", "over") and r["soc_w"] is not None and r["hotset_c"] is not None]
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        if len(pts) < 2 or max(xs) - min(xs) < 1e-6:
+            continue
+        mx_, my_ = statistics.fmean(xs), statistics.fmean(ys)
+        R = sum((x - mx_) * (y - my_) for x, y in zip(xs, ys)) / sum((x - mx_) ** 2 for x in xs)
+        fits[fan] = {"a": my_ - R * mx_, "R": R, "n": len(pts),
+                     "tok": sorted((p[0], p[2]) for p in pts if p[2] is not None)}
+    return fits
+
+
+def interp(pts, x):
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x0 <= x <= x1 and x1 > x0:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return None
+
+
+def map_curve(table, fits, target, margin):
+    """Fan curve points [(tempC, percent)]: per duty (mean watts over fan levels) the lowest fan level
+    predicted to stay <= target - margin, else 100 %; sorted by temperature, percent non-decreasing."""
+    usable = {f: fit for f, fit in fits.items() if fit["R"] > 0}
+    if not usable:
+        return []
+    pts = []
+    for duty in sorted({r["duty_pct"] for r in table}):
+        w = mean([r["soc_w"] for r in table if r["duty_pct"] == duty])
+        if w is None:
+            continue
+        pred = {f: fit["a"] + fit["R"] * w for f, fit in usable.items()}
+        ok = [f for f in sorted(pred) if pred[f] <= target - margin]
+        fan = ok[0] if ok else max(pred)
+        pts.append([pred[fan], 100 if not ok else fan])
+    pts.sort()
+    pct = 0
+    for p in pts:
+        pct = p[1] = max(pct, p[1])
+    pts = [p for p in pts if p[0] < target]
+    return [(round(t, 1), int(p)) for t, p in pts] + [(round(target, 1), 100)]
+
+
+def write_map(outdir, table, ambient, args):
+    write_csv(outdir / "map.csv", MAP_FIELDS, table)
+    T, margin = args.map_target, args.map_margin
+    fits = fit_fans(table)
+    curve = map_curve(table, fits, T, margin)
+    cols = [("fan %", "fan_pct", 0), ("duty %", "duty_pct", 0), ("status", "status", None), ("settle s", "settle_s", 0),
+            ("SoC W", "soc_w", 1), ("hot set C", "hotset_c", 1), ("highest C", "highest_c", 1), ("GPU C", "gpu_c", 1),
+            ("CPU C", "cpu_c", 1), ("battery C", "battery_c", 1), ("fan RPM", "fan_rpm", 0), ("tok/s", "tok_s", 2)]
+    lines = ["# FanPilot thermal map", "",
+             f"Model `{args.model}`. Ambient proxy (palm-rest sensors at idle, fans auto): {fmt(ambient)} C. "
+             "Results shift about +1 C per +1 C of room temperature.", "",
+             f"Load is duty-cycled (rest = busy*(1-d)/d); each cell runs until the filtered temperature max changed "
+             f"< {args.cal_tol:g} C over {args.cal_window:.0f}s (max {args.cal_max:.0f}s) or the hot set "
+             f"(mean of last {MAP_SMOOTH_S:.0f}s) reached {args.map_abort:g} C (`over`: valid, remaining higher "
+             "duties at that fan level skipped). Values are means over the last window.", "",
+             "| " + " | ".join(c[0] for c in cols) + " |", "|" + "---|" * len(cols)]
+    for r in table:
+        lines.append("| " + " | ".join(str(r[k]) if nd is None else fmt(r.get(k), nd) for _, k, nd in cols) + " |")
+    budget = None
+    if fits:
+        lines += ["", f"## Model: hot set = a + R * SoC W (target {T:g} C)", "",
+                  "| fan % | rows | R C/W | a C | max W at target | tok/s there |", "|---|---|---|---|---|---|"]
+        for fan in sorted(fits, reverse=True):
+            f = fits[fan]
+            wmax = (T - f["a"]) / f["R"] if f["R"] > 0 else None
+            tok = interp(f["tok"], wmax) if wmax is not None else None
+            lines.append(f"| {fan} | {f['n']} | {fmt(f['R'], 2)} | {fmt(f['a'])} | {fmt(wmax)} | {fmt(tok, 2)} |")
+            if fan == max(fits) and wmax is not None:
+                budget = (fan, wmax)
+    if curve:
+        lines += ["", f"## Recommended curve (margin {margin:g} C below {T:g} C)", "",
+                  "FanPilot curve points:", "", "| tempC | percent |", "|---|---|"]
+        lines += [f"| {t:g} | {p} |" for t, p in curve]
+        (outdir / "map-curve.json").write_text(json.dumps(
+            {"points": [{"tempC": t, "percent": p} for t, p in curve], "source": "highest", "target_c": T,
+             "ambient_c": ambient}, indent=2))
+    if budget:
+        lines += ["", f"Watts budget to hold {T:g} C at {budget[0]} % fan: **{budget[1]:.1f} W** SoC."]
+    (outdir / "map.md").write_text("\n".join(lines) + "\n")
+    return fits, curve, budget
+
+
+def run_map(args):
+    fans = parse_pcts(args.map_fans, "map fan level", MIN_FIXED_PCT, True)
+    duties = parse_pcts(args.map_duties, "map duty", 1, False)
+    ctl = Ctl(args.ctl)
+    check_not_held(ctl)
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    def on_signal(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+    signal.signal(signal.SIGTERM, on_signal)
+
+    table, holder, power, sampler, load, cur_fan = [], None, None, None, None, None
+    stop_ev, reqs, load_err, duty = threading.Event(), [], [], [1.0]
+    ambient = None
+    t0 = time.time()
+
+    def load_main():
+        try:
+            run_load(args, t0, t0 + 24 * 3600, stop=stop_ev.is_set, duty=lambda: duty[0], reqs=reqs)
+        except Exception as e:
+            load_err.append(str(e))
+
+    def hot_now(began):
+        v = [(r["t"], r.get("hotset")) for r in sampler.rows
+             if r["t"] >= max(began, time.time() - MAP_SMOOTH_S) and r.get("hotset") is not None]
+        # needs 3 samples spanning at least half the smoothing window (shorter only for tiny test windows)
+        ok = len(v) >= 3 and v[-1][0] - v[0][0] >= min(MAP_SMOOTH_S, args.cal_window) / 2
+        return statistics.fmean(x for _, x in v) if ok else None
+    try:
+        ctl.auto()
+        ambient = read_ambient(ctl)
+        log(f"ambient proxy (palm rest): {fmt(ambient)} C")
+        power = PowerReader(ctl, args.sample_interval)
+        power.start()
+        sampler = Sampler(ctl, args.sample_interval, t0, power)
+        sampler.start()
+        load = threading.Thread(target=load_main, daemon=True)
+        load.start()
+        # The load is already running; wait for macOS to spin idle-stopped fans (mode 3) first.
+        deadline = time.time() + args.prewarm_max
+        while not all(f.get("mode") != 3 for f in read_fans(ctl)):
+            if time.time() >= deadline:
+                raise RuntimeError(f"fans stayed stopped by macOS for {args.prewarm_max:.0f} s")
+            time.sleep(2)
+        for fan in fans:
+            for d in duties:
+                for attempt in range(1, CAL_ATTEMPTS + 1):
+                    wait_failsafe_clear(ctl)
+                    if cur_fan != fan or attempt > 1 or holder is None or holder.poll() is not None:
+                        stop_holder(holder)
+                        holder = start_holder(ctl, fan, len(duties) * args.cal_max + HOLD_MARGIN)
+                        cur_fan = fan
+                    sampler.set_expect(str(fan), holder)
+                    duty[0] = d / 100.0
+                    began, last_fs = time.time(), time.time()
+                    log(f"=== map fan {fan}% duty {d}%: waiting for steady temperature (max {args.cal_max:.0f}s)")
+                    status = "settled"
+                    while True:
+                        time.sleep(min(1.0, args.sample_interval))
+                        now = time.time()
+                        if load_err:
+                            raise RuntimeError(load_err[0])
+                        if sampler.problem:
+                            status = "over" if failsafe_active(ctl) else "invalid"
+                            break
+                        if now - last_fs >= 5:
+                            last_fs = now
+                            if failsafe_active(ctl):
+                                status = "over"
+                                break
+                        hot = hot_now(began)
+                        if hot is not None and hot >= args.map_abort:
+                            status = "over"
+                            break
+                        if now - began >= args.cal_max:
+                            status = "not settled"
+                            break
+                        if now - began >= args.cal_window and is_steady(sampler.rows, now, args.cal_window, args.cal_tol):
+                            break
+                    if status != "invalid" or attempt == CAL_ATTEMPTS:
+                        break
+                    log(f"fan {fan}% duty {d}%: INVALID: {sampler.problem}; retrying ({attempt}/{CAL_ATTEMPTS})")
+                row = map_row(fan, d, status, sampler.rows, reqs, began, time.time(), args.cal_window)
+                table.append(row)
+                log(f"fan {fan}% duty {d}%: {status}, {fmt(row['soc_w'])} W, hot set {fmt(row['hotset_c'])} C, "
+                    f"{fmt(row['tok_s'], 2)} tok/s")
+                write_map(outdir, table, ambient, args)
+                if status == "over":
+                    log(f"fan {fan}%: limit reached at duty {d}%; skipping higher duties")
+                    break
+    except KeyboardInterrupt:
+        log("interrupted; fans restored to auto")
+    finally:
+        stop_ev.set()
+        if sampler:
+            sampler.stop_ev.set()
+            sampler.join(10)
+        if power:
+            power.stop()
+        stop_holder(holder)
+        ctl.auto()
+        if load:
+            load.join(30)
+        if sampler:
+            write_csv(outdir / "samples-map.csv", SAMPLE_FIELDS, sampler.rows)
+        write_csv(outdir / "requests-map.csv", REQUEST_FIELDS, reqs)
+        if table:
+            fits, curve, budget = write_map(outdir, table, ambient, args)
+            if curve:
+                print("Recommended curve (tempC -> percent): " + ", ".join(f"{t:g}C:{p}%" for t, p in curve))
+            if budget:
+                print(f"Watts budget to hold {args.map_target:g} C at {budget[0]} % fan: {budget[1]:.1f} W SoC")
+    log(f"results in {outdir}")
+    return table
+
+
 # ---------------------------------------------------------------- self-test
 
 FAKE_CTL = r'''#!{py}
@@ -800,7 +1057,13 @@ def target():
     except OSError: return 2000.0
 a = sys.argv[1:]
 if a[:1] == ["sensors"]:
-    hot = 60 if getmode() == "auto" else 55
+    try: load = float(open(os.path.join(d, "load")).read())
+    except (OSError, ValueError): load = 1.0
+    if flag("load_model"):
+        fan = 30 if getmode() == "auto" else (target() - 2000) / 40
+        hot = 45 + load * (65 - 0.35 * fan)
+    else:
+        hot = 60 if getmode() == "auto" else 55
     print(json.dumps({{"aggregates": {{"averageCPU": hot-5, "computerAverage": hot-8, "failsafeHotSet": hot,
         "highest": hot, "highestCPU": hot-2}}, "sensors": [
         {{"key": "Tp01", "id": "a", "name": "CPU 1", "area": "cpu", "celsius": hot-2, "valid": True}},
@@ -808,6 +1071,7 @@ if a[:1] == ["sensors"]:
         {{"key": "TCMb", "id": "e", "name": "x", "area": "other", "celsius": hot+30, "valid": True}},
         {{"key": "TVD0", "id": "f", "name": "y", "area": "other", "celsius": hot+20, "valid": True}},
         {{"key": "TB0T", "id": "c", "name": "Battery", "area": "battery", "celsius": 30.5, "valid": True}},
+        {{"key": "Tp9", "id": "g", "name": "Palm", "area": "palmRest", "celsius": 28.0, "valid": True}},
         {{"key": "Tx", "id": "d", "name": "Dead", "area": "gpu", "celsius": None, "valid": False}}]}}))
 elif a[:1] == ["list"]:
     rpm = 2300 if getmode() == "auto" else 4000
@@ -825,7 +1089,10 @@ elif a[:1] == ["status"]:
 elif a[:1] == ["power"]:
     iv = float(a[a.index("--interval")+1]) if "--interval" in a else 1.0
     while True:
-        print(json.dumps({{"t": time.time(), "soc": 20+random.random(), "cpu": 12.0, "gpu": 6.0, "ane": 0.0,
+        try: ld = float(open(os.path.join(d, "load")).read())
+        except (OSError, ValueError): ld = 1.0
+        soc = 8 + 20 * ld + random.random() * 0.3 if flag("load_model") else 20 + random.random()
+        print(json.dumps({{"t": time.time(), "soc": soc, "cpu": 12.0, "gpu": 6.0, "ane": 0.0,
                           "dram": 2.0, "system": None if random.random() < .2 else 35.0}}), flush=True)
         time.sleep(iv)
 elif a[:2] == ["set", "all"]:
@@ -846,7 +1113,7 @@ else:
 def self_test():
     import http.server
     import socketserver
-    seen = []
+    seen, busy, loadfile = [], [], []
 
     class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -855,6 +1122,11 @@ def self_test():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append(body)
+            t = time.time()
+            busy.append((t, t + 0.25))
+            frac = sum(min(e, t + 0.25) - max(s_, t - 0.75) for s_, e in busy if e > t - 0.75)
+            if loadfile:
+                loadfile[0].write_text(str(min(1.0, frac)))
             time.sleep(0.25)
             out = json.dumps({"content": "x", "timings": {"prompt_n": 1500, "prompt_per_second": 400.0,
                               "predicted_n": body["n_predict"], "predicted_per_second": 50.0}}).encode()
@@ -874,6 +1146,7 @@ def self_test():
         ctl.write_text(FAKE_CTL.format(py=sys.executable))
         ctl.chmod(0o755)
         out = Path(td) / "out"
+        loadfile.append(Path(td) / "load")
         args = parse_args(["--model", "mock", "--url", f"http://127.0.0.1:{srv.server_address[1]}",
                            "--ctl", str(ctl), "--configs", "auto,50", "--duration", "6", "--cooldown-max", "3",
                            "--sample-interval", "0.5", "--cold-window", "2", "--eq-window", "3",
@@ -984,6 +1257,38 @@ def self_test():
         assert all(t["note"] == "settled" for t in table), table
         assert (o4 / "calibration.csv").exists() and "| 70 |" in (o4 / "calibration.md").read_text()
         assert (Path(td) / "mode").read_text() == "auto"
+
+        # map: temperature depends on fan level and load duty; fan 40 % goes over at duty 75, skipping 100
+        (Path(td) / "load_model").write_text("1")
+        o5 = Path(td) / "o5"
+        table = run_map(parse_args(base + ["--map", "--map-fans", "40,100", "--map-duties", "50,75,100",
+                                           "--map-abort", "78", "--map-target", "80", "--cal-window", "6",
+                                           "--cal-tol", "8", "--cal-max", "16", "--out", str(o5)]))
+        got = [(t["fan_pct"], t["duty_pct"], t["status"]) for t in table]
+        assert [g[:2] for g in got] == [(100, 50), (100, 75), (100, 100), (40, 50), (40, 75)], got
+        assert got[-1][2] == "over" and (40, 100) not in [g[:2] for g in got], got
+        assert all(g[2] in ("settled", "not settled") for g in got[:4]), got
+        with open(o5 / "map.csv") as f:
+            mrows = list(csv.DictReader(f))
+        assert len(mrows) == 5 and float(mrows[0]["soc_w"]) > 5 and float(mrows[0]["tok_s"]) == 50.0, mrows[0]
+        mmd = (o5 / "map.md").read_text()
+        assert "Ambient proxy" in mmd and "28.0 C" in mmd and "FanPilot curve points" in mmd, mmd
+        cj = json.loads((o5 / "map-curve.json").read_text())
+        pts = cj["points"]
+        assert cj["source"] == "highest" and cj["target_c"] == 80 and cj["ambient_c"] == 28.0, cj
+        assert pts and pts[-1] == {"tempC": 80.0, "percent": 100}, pts
+        assert all(a["percent"] <= b["percent"] and a["tempC"] <= b["tempC"] for a, b in zip(pts, pts[1:])), pts
+        assert (Path(td) / "mode").read_text() == "auto"
+        # duty cycling: d=0.5 rests as long as each request takes (0.25 s of 0.25 s busy)
+        n_a = len(run_load(parse_args(base), time.time(), time.time() + 2, duty=lambda: 0.5))
+        assert n_a <= 5, n_a
+        # fit / curve maths on synthetic cells
+        syn = [{"fan_pct": f, "duty_pct": d, "status": "settled", "soc_w": w, "hotset_c": 40 + (0.6 if f == 100 else 1.2) * w,
+                "tok_s": 10.0 * w} for f in (100, 50) for d, w in ((50, 10), (100, 20))]
+        fits = fit_fans(syn)
+        assert abs(fits[100]["R"] - 0.6) < 1e-9 and abs(fits[50]["a"] - 40) < 1e-9, fits
+        cv = map_curve(syn, fits, 80, 5)
+        assert cv == [(52.0, 50), (64.0, 50), (80.0, 100)], cv
     srv.shutdown()
     print("SELF-TEST PASSED")
 
@@ -1016,6 +1321,15 @@ def parse_args(argv=None):
     p.add_argument("--cal-window", type=float, default=60, help="seconds the temperature must stay within --cal-tol")
     p.add_argument("--cal-tol", type=float, default=0.5, help="C of allowed temperature change over the window")
     p.add_argument("--cal-max", type=float, default=360, help="max seconds per calibration level")
+    p.add_argument("--map", action="store_true",
+                   help="thermal map mode: duty-cycled load x fixed fan levels; fits hot set vs SoC W per fan "
+                        "level and recommends a fan curve (map.csv, map.md, map-curve.json)")
+    p.add_argument("--map-fans", default="100,80,60,40", help="map fan levels in percent (run descending)")
+    p.add_argument("--map-duties", default="25,50,75,100", help="map load duty cycles in percent (run ascending)")
+    p.add_argument("--map-abort", type=float, default=95,
+                   help="end a map cell and skip higher duties when the hot set (10 s mean) reaches this C")
+    p.add_argument("--map-target", type=float, default=80, help="thermal target C for the fit and curve")
+    p.add_argument("--map-margin", type=float, default=5, help="curve keeps predicted hot set <= target - margin")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--yes", action="store_true", help="skip confirmation")
@@ -1041,6 +1355,25 @@ def main():
         return
     if not args.model:
         raise SystemExit("--model is required (use --list-models to see names)")
+    if args.map:
+        fans = parse_pcts(args.map_fans, "map fan level", MIN_FIXED_PCT, True)
+        duties = parse_pcts(args.map_duties, "map duty", 1, False)
+        n = len(fans) * len(duties)
+        print(f"Map plan: model={args.model} url={args.url} ctl={args.ctl}")
+        print(f"  {len(fans)} fan levels ({','.join(map(str, fans))}%) x {len(duties)} load duties "
+              f"({','.join(map(str, duties))}%) = {n} cells; one load thread, duty-cycled by resting busy*(1-d)/d")
+        print(f"  each cell until the filtered temperature max changes < {args.cal_tol:g} C over "
+              f"{args.cal_window:.0f}s (max {args.cal_max:.0f}s); a cell whose hot set (10 s mean) reaches "
+              f"{args.map_abort:g} C ends as `over` and skips the higher duties at that fan level")
+        print(f"  fit target {args.map_target:g} C, curve margin {args.map_margin:g} C")
+        print(f"Estimated wall time: {fmt_dur(len(fans) * (args.cal_window + 5))} (every fan level stops at its first "
+              f"cell) to {fmt_dur(n * args.cal_max)} (no cell ever stops early), plus idle/prewarm and failsafe waits")
+        print(f"Output: {args.out}")
+        if args.dry_run:
+            return
+        confirm(args)
+        run_map(args)
+        return
     if args.calibrate:
         levels = parse_levels(args.cal_levels)
         n = len(levels)
