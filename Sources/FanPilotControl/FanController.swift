@@ -40,6 +40,12 @@ public enum DemandDriver: Equatable, Sendable {
     /// The mode's own input is gone (its sensor, or every temperature): the fan goes back to the
     /// system whatever battery or feedforward would ask.
     case lost
+    /// The power floor won; `watts` is the smoothed SoC power.
+    case powerFloor(watts: Double)
+    /// Nothing asks for the fan; held at the floor on the adapter.
+    case hold
+    /// macOS has the fan stopped (mode 3); waiting for it to spin.
+    case idleStopped
     /// Nothing asks for the fan: it eases to its minimum and is released (or stays released).
     case idle
 }
@@ -63,12 +69,14 @@ public struct ControllerOutput: Equatable, Sendable {
     public var batteryPercent: Double?
     /// Percent the power feedforward currently demands, if any.
     public var feedforwardPercent: Double?
+    /// Percent the power floor currently demands, if any.
+    public var powerFloorPercent: Double?
     /// What decides each Boost, Curve or Target fan's speed, by fan index. Other modes have no entry.
     public var drivers: [Int: DemandDriver]
 
     public init(directives: [FanDirective], emergency: Bool, sensorsLost: Bool, activeBoostRuleIDs: [UUID],
                 curvePercent: Double? = nil, batteryPercent: Double? = nil, feedforwardPercent: Double? = nil,
-                drivers: [Int: DemandDriver] = [:]) {
+                powerFloorPercent: Double? = nil, drivers: [Int: DemandDriver] = [:]) {
         self.directives = directives
         self.emergency = emergency
         self.sensorsLost = sensorsLost
@@ -76,6 +84,7 @@ public struct ControllerOutput: Equatable, Sendable {
         self.curvePercent = curvePercent
         self.batteryPercent = batteryPercent
         self.feedforwardPercent = feedforwardPercent
+        self.powerFloorPercent = powerFloorPercent
         self.drivers = drivers
     }
 

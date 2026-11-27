@@ -23,6 +23,16 @@ public struct HelperConfig: Codable, Equatable, Sendable {
     /// Upper bound for any client lease TTL. Clamped to 5...120.
     public var leaseMaxSeconds: Double
     public var socketPath: String
+    /// Guard: keep a client-held fan at maximum when its client vanishes while the hot set is warm.
+    public var guardEnabled: Bool
+    /// Guard engages when the hot set is at or above this. Clamped to 50...90.
+    public var guardHoldAboveC: Double
+    /// Guard releases once the hot set stays below this for `guardCoolSeconds`. Clamped to 40...(guardHoldAboveC - 5).
+    public var guardReleaseBelowC: Double
+    /// Clamped to 10...1800.
+    public var guardCoolSeconds: Double
+    /// Upper bound for one guard hold. Clamped to 60...86400.
+    public var guardMaxSeconds: Double
 
     public static let defaultSocketPath = Constants.socketPath
 
@@ -31,18 +41,29 @@ public struct HelperConfig: Codable, Equatable, Sendable {
                 pinnedCdhashes: [String] = [],
                 failsafeTempC: Double = Constants.defaultFailsafeTempC,
                 leaseMaxSeconds: Double = Constants.defaultLeaseMaxSeconds,
-                socketPath: String = HelperConfig.defaultSocketPath) {
+                socketPath: String = HelperConfig.defaultSocketPath,
+                guardEnabled: Bool = true,
+                guardHoldAboveC: Double = 70,
+                guardReleaseBelowC: Double = 60,
+                guardCoolSeconds: Double = 120,
+                guardMaxSeconds: Double = 43200) {
         self.allowedUIDs = allowedUIDs
         self.authMode = authMode
         self.pinnedCdhashes = pinnedCdhashes
         self.failsafeTempC = failsafeTempC
         self.leaseMaxSeconds = leaseMaxSeconds
         self.socketPath = socketPath
+        self.guardEnabled = guardEnabled
+        self.guardHoldAboveC = guardHoldAboveC
+        self.guardReleaseBelowC = guardReleaseBelowC
+        self.guardCoolSeconds = guardCoolSeconds
+        self.guardMaxSeconds = guardMaxSeconds
         self = normalized()
     }
 
     private enum CodingKeys: String, CodingKey {
         case allowedUIDs, authMode, pinnedCdhashes, failsafeTempC, leaseMaxSeconds, socketPath
+        case guardEnabled, guardHoldAboveC, guardReleaseBelowC, guardCoolSeconds, guardMaxSeconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -52,7 +73,12 @@ public struct HelperConfig: Codable, Equatable, Sendable {
                   pinnedCdhashes: c.value(.pinnedCdhashes, default: []),
                   failsafeTempC: c.value(.failsafeTempC, default: Constants.defaultFailsafeTempC),
                   leaseMaxSeconds: c.value(.leaseMaxSeconds, default: Constants.defaultLeaseMaxSeconds),
-                  socketPath: c.value(.socketPath, default: HelperConfig.defaultSocketPath))
+                  socketPath: c.value(.socketPath, default: HelperConfig.defaultSocketPath),
+                  guardEnabled: c.value(.guardEnabled, default: true),
+                  guardHoldAboveC: c.value(.guardHoldAboveC, default: 70),
+                  guardReleaseBelowC: c.value(.guardReleaseBelowC, default: 60),
+                  guardCoolSeconds: c.value(.guardCoolSeconds, default: 120),
+                  guardMaxSeconds: c.value(.guardMaxSeconds, default: 43200))
     }
 
     /// A copy with every value forced into its safe range (the failsafe can never be raised above
@@ -63,6 +89,10 @@ public struct HelperConfig: Codable, Equatable, Sendable {
                                        in: Constants.failsafeTempMinC...Constants.failsafeTempMaxC,
                                        fallback: Constants.defaultFailsafeTempC)
         copy.leaseMaxSeconds = sanitized(leaseMaxSeconds, in: 5...120, fallback: Constants.defaultLeaseMaxSeconds)
+        copy.guardHoldAboveC = sanitized(guardHoldAboveC, in: 50...90, fallback: 70)
+        copy.guardReleaseBelowC = sanitized(guardReleaseBelowC, in: 40...(copy.guardHoldAboveC - 5), fallback: 60)
+        copy.guardCoolSeconds = sanitized(guardCoolSeconds, in: 10...1800, fallback: 120)
+        copy.guardMaxSeconds = sanitized(guardMaxSeconds, in: 60...86400, fallback: 43200)
         if copy.socketPath.isEmpty { copy.socketPath = Self.defaultSocketPath }
         copy.pinnedCdhashes = copy.pinnedCdhashes.map { $0.lowercased() }
         return copy

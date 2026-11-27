@@ -277,4 +277,22 @@ final class WireTests: XCTestCase {
         XCTAssertNoThrow(try streaming.append(Data("0123456789".utf8)))
         XCTAssertThrowsError(try streaming.append(Data("0123456789".utf8)), "no newline yet and already over the cap")
     }
+
+    func testFanStatusGuardHoldIsOptionalAndRoundTrips() throws {
+        let old = #"{"id":2,"ok":true,"op":"status","fans":[{"index":0,"actualRPM":0,"targetRPM":0,"mode":3,"minRPM":2317,"maxRPM":7826,"owned":false,"leaseRemainS":0}],"failsafe":{"active":false}}"#
+        let decoded = try WireCodec.decodeReply(Data(old.utf8))
+        guard case .status(let status) = decoded.body else { return XCTFail("\(decoded)") }
+        XCTAssertNil(status.fans[0].guardHold)
+
+        let held = FanStatus(index: 0, actualRPM: 7000, targetRPM: 7826, mode: 1, minRPM: 2317, maxRPM: 7826,
+                             owned: true, leaseRemainS: 0, guardHold: true)
+        let reply = WireReply.success(id: 3, body: .status(StatusReply(fans: [held])))
+        let data = try WireCodec.encode(reply)
+        XCTAssertEqual(try WireCodec.decodeReply(data), reply)
+        guard case .status(let back) = try WireCodec.decodeReply(data).body else { return XCTFail() }
+        XCTAssertEqual(back.fans[0].guardHold, true)
+
+        let plain = FanStatus(index: 0, actualRPM: 0, targetRPM: 0, mode: 0, minRPM: 1, maxRPM: 2, owned: false, leaseRemainS: 0)
+        XCTAssertFalse(String(decoding: try WireCodec.encode(WireReply.success(id: 4, body: .status(StatusReply(fans: [plain])))), as: UTF8.self).contains("guardHold"))
+    }
 }

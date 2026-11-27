@@ -52,12 +52,16 @@ public struct FanInput: Equatable, Sendable {
     public var actualRPM: Double?
     /// False when no backend can drive this fan (monitor-only mode).
     public var canControl: Bool
+    /// macOS has stopped this fan at idle (SMC mode 3). The helper refuses to take such a fan over.
+    public var idleStopped: Bool
 
-    public init(index: Int, limits: FanLimits, actualRPM: Double? = nil, canControl: Bool = true) {
+    public init(index: Int, limits: FanLimits, actualRPM: Double? = nil, canControl: Bool = true,
+                idleStopped: Bool = false) {
         self.index = index
         self.limits = limits
         self.actualRPM = actualRPM
         self.canControl = canControl
+        self.idleStopped = idleStopped
     }
 
     public init(info: FanInfo, actualRPM: Double? = nil) {
@@ -66,6 +70,8 @@ public struct FanInput: Equatable, Sendable {
     }
 
     public init(info: FanInfo, reading: FanReading?) {
-        self.init(info: info, actualRPM: reading?.actualRPM)
+        self.init(index: info.index, limits: FanLimits(info), actualRPM: reading?.actualRPM,
+                  canControl: info.backend.canControl,
+                  idleStopped: reading?.mode == FanStatus.idleStopMode)
     }
 }

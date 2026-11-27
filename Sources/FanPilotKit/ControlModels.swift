@@ -245,6 +245,82 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Fan demand from the level of SoC power. 0 % at `startW`, `maxPercent` at `fullW`, linear between.
+public struct PowerFloorSettings: Codable, Equatable, Hashable, Sendable {
+    public var enabled: Bool
+    public var startW: Double
+    public var fullW: Double
+    public var tauS: Double
+    public var holdSeconds: Double
+    public var maxPercent: Double
+
+    public static let defaultStartW: Double = 8
+    public static let defaultFullW: Double = 14
+    public static let defaultHoldSeconds: Double = 300
+
+    public init(enabled: Bool = true, startW: Double = 8, fullW: Double = 14, tauS: Double = 3,
+                holdSeconds: Double = 300, maxPercent: Double = 100) {
+        self.enabled = enabled
+        self.startW = startW
+        self.fullW = fullW
+        self.tauS = tauS
+        self.holdSeconds = holdSeconds
+        self.maxPercent = maxPercent
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, startW, fullW, tauS, holdSeconds, maxPercent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(enabled: c.value(.enabled, default: true),
+                  startW: c.value(.startW, default: Self.defaultStartW),
+                  fullW: c.value(.fullW, default: Self.defaultFullW),
+                  tauS: c.value(.tauS, default: 3),
+                  holdSeconds: c.value(.holdSeconds, default: Self.defaultHoldSeconds),
+                  maxPercent: c.value(.maxPercent, default: 100))
+    }
+
+    public func normalized() -> PowerFloorSettings {
+        var copy = self
+        copy.startW = sanitized(copy.startW, in: 1...60, fallback: Self.defaultStartW)
+        copy.fullW = sanitized(copy.fullW, in: (copy.startW + 1)...80, fallback: Self.defaultFullW)
+        copy.tauS = sanitized(copy.tauS, in: 0.5...30, fallback: 3)
+        copy.holdSeconds = sanitized(copy.holdSeconds, in: 0...1800, fallback: Self.defaultHoldSeconds)
+        copy.maxPercent = sanitized(copy.maxPercent, in: 0...100, fallback: 100)
+        return copy
+    }
+}
+
+/// On the power adapter, a demand-driven fan with no demand idles at `floorPercent` instead of being released.
+public struct HoldSettings: Codable, Equatable, Hashable, Sendable {
+    public var onAdapter: Bool
+    /// Percent of the fan range; 0 = fan minimum RPM.
+    public var floorPercent: Double
+
+    public init(onAdapter: Bool = true, floorPercent: Double = 0) {
+        self.onAdapter = onAdapter
+        self.floorPercent = floorPercent
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case onAdapter, floorPercent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(onAdapter: c.value(.onAdapter, default: true),
+                  floorPercent: c.value(.floorPercent, default: 0))
+    }
+
+    public func normalized() -> HoldSettings {
+        var copy = self
+        copy.floorPercent = sanitized(copy.floorPercent, in: 0...60, fallback: 0)
+        return copy
+    }
+}
+
 /// Accepts and ignores any JSON value; used to step over a corrupt array element.
 private struct DiscardedValue: Decodable {
     init(from decoder: Decoder) throws {}
@@ -465,6 +541,10 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
     /// Ceiling for the combined demand of Boost, Curve, Target and Smart Cooling (percent of the
     /// fan range). Sustained 100 % wears fans for little gain. Emergencies, Manual and Max ignore it.
     public var maxAutoPercent: Double
+    /// Fan demand from the level of SoC power (leads temperature by seconds).
+    public var powerFloor: PowerFloorSettings
+    /// Keep demand-driven fans running (not released) while on the power adapter.
+    public var hold: HoldSettings
 
     public static let defaultTargetTempC: Double = 92
     public static let targetTempRange: ClosedRange<Double> = 70...100
@@ -474,7 +554,8 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
                 boost: BoostSettings = BoostSettings(), curve: CurveSettings = CurveSettings(),
                 targetTempC: Double = Policy.defaultTargetTempC,
                 target: TargetSettings = TargetSettings(), battery: BatterySettings = BatterySettings(),
-                feedforward: FeedforwardSettings = FeedforwardSettings(), maxAutoPercent: Double = 100) {
+                feedforward: FeedforwardSettings = FeedforwardSettings(), maxAutoPercent: Double = 100,
+                powerFloor: PowerFloorSettings = PowerFloorSettings(), hold: HoldSettings = HoldSettings()) {
         self.perFan = perFan
         self.linkFans = linkFans
         self.boost = boost
@@ -484,10 +565,13 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
         self.battery = battery
         self.feedforward = feedforward
         self.maxAutoPercent = maxAutoPercent
+        self.powerFloor = powerFloor
+        self.hold = hold
     }
 
     private enum CodingKeys: String, CodingKey {
         case perFan, linkFans, boost, curve, targetTempC, target, battery, feedforward, maxAutoPercent
+        case powerFloor, hold
     }
 
     public init(from decoder: Decoder) throws {
@@ -512,7 +596,9 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
                   target: c.value(.target, default: TargetSettings()),
                   battery: c.value(.battery, default: BatterySettings()),
                   feedforward: c.value(.feedforward, default: FeedforwardSettings()),
-                  maxAutoPercent: c.value(.maxAutoPercent, default: 100))
+                  maxAutoPercent: c.value(.maxAutoPercent, default: 100),
+                  powerFloor: c.value(.powerFloor, default: PowerFloorSettings()),
+                  hold: c.value(.hold, default: HoldSettings()))
     }
 
     /// Policy of fan `index`; the default (auto) if none is stored.
@@ -557,6 +643,8 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
         copy.feedforward = copy.feedforward.normalized()
         copy.targetTempC = sanitized(copy.targetTempC, in: Self.targetTempRange, fallback: Self.defaultTargetTempC)
         copy.maxAutoPercent = sanitized(copy.maxAutoPercent, in: Self.maxAutoPercentRange, fallback: 100)
+        copy.powerFloor = copy.powerFloor.normalized()
+        copy.hold = copy.hold.normalized()
         return copy
     }
 }

@@ -69,8 +69,10 @@ public struct DemandFollower: Equatable, Sendable {
     ///   - startRPM: speed to start the ramp from when taking the fan over.
     ///   - snapUp: emergency bypass: a higher goal is reached immediately and the engage delay is
     ///     skipped.
+    ///   - skipEngageDelay: take the fan over at once, without the other snapUp effects.
     public mutating func update(demandPercent: Double?, limits: FanLimits, startRPM: Double,
-                                parameters: Parameters, now: TimeInterval, snapUp: Bool = false) -> FanCommand {
+                                parameters: Parameters, now: TimeInterval, snapUp: Bool = false,
+                                skipEngageDelay: Bool = false) -> FanCommand {
         guard limits.isUsable else {
             reset()
             return .auto
@@ -85,7 +87,7 @@ public struct DemandFollower: Equatable, Sendable {
             if demandSince == nil || now < demandSince! { demandSince = now }
             let waited = now - (demandSince ?? now)
             let delay = parameters.engageDelaySeconds.isFinite ? Swift.max(parameters.engageDelaySeconds, 0) : 0
-            if !snapUp, waited < delay { return .auto }
+            if !snapUp, !skipEngageDelay, waited < delay { return .auto }
             limiter.reset(to: RPMMath.clamp(startRPM, to: limits), now: now)
             phase = .following
             noDemandSince = nil

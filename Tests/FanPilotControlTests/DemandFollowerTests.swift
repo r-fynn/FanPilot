@@ -135,4 +135,18 @@ final class DemandFollowerTests: XCTestCase {
         XCTAssertEqual(f.phase, .released)
         XCTAssertEqual(rpm(&f, demand: nil, at: 1), .auto)
     }
+
+    func testSkipEngageDelayEngagesAtOnceWhileDefaultStillWaits() {
+        let slow = DemandFollower.Parameters(rampUpSeconds: 6, rampDownSeconds: 20, releaseDelaySeconds: 10,
+                                             engageDelaySeconds: 20)
+        var waiting = DemandFollower()
+        XCTAssertEqual(waiting.update(demandPercent: 100, limits: limits, startRPM: 1350, parameters: slow, now: 0), .auto)
+        XCTAssertEqual(waiting.update(demandPercent: 100, limits: limits, startRPM: 1350, parameters: slow, now: 19), .auto)
+        XCTAssertEqual(waiting.update(demandPercent: 100, limits: limits, startRPM: 1350, parameters: slow, now: 20), .rpm(1350))
+
+        var skipping = DemandFollower()
+        XCTAssertEqual(skipping.update(demandPercent: 100, limits: limits, startRPM: 1350, parameters: slow, now: 0,
+                                       skipEngageDelay: true), .rpm(1350))
+        XCTAssertTrue(skipping.isFollowing)
+    }
 }

@@ -270,6 +270,9 @@ public struct FanStatus: Hashable, Sendable, Codable, Identifiable {
     public var fault: String?
     /// The SMC's `FBAD` bit for this fan (latched until reboot). Absent from older helpers.
     public var fbad: Bool?
+    /// The helper holds this fan at maximum as a guard hold (its client vanished while warm).
+    /// Absent from older helpers and when false.
+    public var guardHold: Bool?
 
     public var id: Int { index }
 
@@ -278,7 +281,8 @@ public struct FanStatus: Hashable, Sendable, Codable, Identifiable {
 
     public init(index: Int, actualRPM: Double, targetRPM: Double, mode: Int, minRPM: Double,
                 maxRPM: Double, owned: Bool, leaseRemainS: Double,
-                releasePending: Bool? = nil, fault: String? = nil, fbad: Bool? = nil) {
+                releasePending: Bool? = nil, fault: String? = nil, fbad: Bool? = nil,
+                guardHold: Bool? = nil) {
         self.index = index
         self.actualRPM = actualRPM
         self.targetRPM = targetRPM
@@ -290,6 +294,7 @@ public struct FanStatus: Hashable, Sendable, Codable, Identifiable {
         self.releasePending = releasePending
         self.fault = fault
         self.fbad = fbad
+        self.guardHold = guardHold
     }
 
     public init(reading: FanReading, owned: Bool, leaseRemainS: Double) {

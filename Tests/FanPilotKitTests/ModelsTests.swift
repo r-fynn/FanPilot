@@ -447,4 +447,100 @@ final class ModelsTests: XCTestCase {
         p.maxAutoPercent = .nan
         XCTAssertEqual(p.normalized().maxAutoPercent, 100)
     }
+
+    // MARK: Power floor, hold, guard (WP0 contracts)
+
+    func testPolicyWithoutPowerFloorOrHoldTakesDefaults() throws {
+        let p = try JSONDecoder().decode(Policy.self, from: Data("{}".utf8))
+        XCTAssertEqual(p.powerFloor, PowerFloorSettings())
+        XCTAssertEqual(p.hold, HoldSettings())
+        XCTAssertTrue(p.powerFloor.enabled)
+        XCTAssertEqual(p.powerFloor.startW, 8)
+        XCTAssertEqual(p.powerFloor.fullW, 14)
+        XCTAssertEqual(p.powerFloor.tauS, 3)
+        XCTAssertEqual(p.powerFloor.holdSeconds, 300)
+        XCTAssertEqual(p.powerFloor.maxPercent, 100)
+        XCTAssertTrue(p.hold.onAdapter)
+        XCTAssertEqual(p.hold.floorPercent, 0)
+    }
+
+    func testPolicyPowerFloorAndHoldRoundTrip() throws {
+        let policy = Policy(powerFloor: PowerFloorSettings(enabled: false, startW: 10, fullW: 20, tauS: 5,
+                                                           holdSeconds: 60, maxPercent: 80),
+                            hold: HoldSettings(onAdapter: false, floorPercent: 25))
+        let data = try JSONEncoder().encode(policy)
+        let back = try JSONDecoder().decode(Policy.self, from: data)
+        XCTAssertEqual(back, policy)
+        XCTAssertEqual(back.powerFloor.maxPercent, 80)
+        XCTAssertEqual(back.hold.floorPercent, 25)
+    }
+
+    func testPowerFloorAndHoldMalformedValuesNormalizeIntoRange() throws {
+        let json = #"{"powerFloor":{"startW":"x","fullW":5,"holdSeconds":-4,"tauS":1000,"maxPercent":250},"hold":{"floorPercent":-5}}"#
+        let p = try JSONDecoder().decode(Policy.self, from: Data(json.utf8)).normalized()
+        XCTAssertEqual(p.powerFloor.startW, 8)                       // malformed -> default
+        XCTAssertGreaterThanOrEqual(p.powerFloor.fullW, p.powerFloor.startW + 1)
+        XCTAssertEqual(p.powerFloor.holdSeconds, 0)
+        XCTAssertEqual(p.powerFloor.tauS, 30)
+        XCTAssertEqual(p.powerFloor.maxPercent, 100)
+        XCTAssertEqual(p.hold.floorPercent, 0)
+
+        let inverted = PowerFloorSettings(startW: 20, fullW: 10).normalized()
+        XCTAssertEqual(inverted.startW, 20)
+        XCTAssertEqual(inverted.fullW, 21)
+        let nan = PowerFloorSettings(startW: .nan, fullW: .nan, tauS: .nan, holdSeconds: .nan, maxPercent: .nan).normalized()
+        XCTAssertEqual(nan, PowerFloorSettings())
+        XCTAssertEqual(HoldSettings(floorPercent: .nan).normalized().floorPercent, 0)
+        XCTAssertEqual(HoldSettings(floorPercent: 99).normalized().floorPercent, 60)
+        XCTAssertEqual(Policy(powerFloor: PowerFloorSettings(startW: 0, fullW: 500)).normalized().powerFloor.startW, 1)
+        XCTAssertEqual(Policy(powerFloor: PowerFloorSettings(startW: 0, fullW: 500)).normalized().powerFloor.fullW, 80)
+    }
+
+    func testCurrentUserPolicyShapeKeepsEveryExistingValue() throws {
+        let json = #"{"perFan":[{"mode":"curve"},{"mode":"curve"}],"linkFans":true,"targetTempC":85,"maxAutoPercent":90,"feedforward":{"enabled":true,"maxPercent":60},"boost":{"engageDelaySeconds":20,"rampUpSeconds":12}}"#
+        let p = try JSONDecoder().decode(Policy.self, from: Data(json.utf8))
+        XCTAssertEqual(p.perFan.count, 2)
+        XCTAssertEqual(p.perFan[0].mode, .curve)
+        XCTAssertEqual(p.targetTempC, 85)
+        XCTAssertEqual(p.maxAutoPercent, 90)
+        XCTAssertEqual(p.feedforward.maxPercent, 60)
+        XCTAssertEqual(p.boost.engageDelaySeconds, 20)
+        XCTAssertEqual(p.boost.rampUpSeconds, 12)
+        XCTAssertEqual(p.powerFloor, PowerFloorSettings())
+        XCTAssertEqual(p.hold, HoldSettings())
+    }
+
+    func testHelperConfigGuardDefaultsFromTheInstalledFile() {
+        let installed = #"{"allowedUIDs":[501],"authMode":"uid","failsafeTempC":100,"leaseMaxSeconds":30,"pinnedCdhashes":[],"socketPath":"/var/run/fanpilot.sock"}"#
+        let c = HelperConfig.decode(from: Data(installed.utf8))
+        XCTAssertEqual(c.allowedUIDs, [501])
+        XCTAssertEqual(c.failsafeTempC, 100)
+        XCTAssertTrue(c.guardEnabled)
+        XCTAssertEqual(c.guardHoldAboveC, 70)
+        XCTAssertEqual(c.guardReleaseBelowC, 60)
+        XCTAssertEqual(c.guardCoolSeconds, 120)
+        XCTAssertEqual(c.guardMaxSeconds, 43200)
+        XCTAssertEqual(HelperConfig(), HelperConfig.decode(from: Data("{}".utf8)))
+    }
+
+    func testHelperConfigGuardValuesAreClamped() {
+        let high = HelperConfig(guardHoldAboveC: 120, guardReleaseBelowC: 200, guardCoolSeconds: 99_999, guardMaxSeconds: 1_000_000)
+        XCTAssertEqual(high.guardHoldAboveC, 90)
+        XCTAssertEqual(high.guardReleaseBelowC, 85)
+        XCTAssertEqual(high.guardCoolSeconds, 1800)
+        XCTAssertEqual(high.guardMaxSeconds, 86400)
+        let low = HelperConfig(guardHoldAboveC: 10, guardReleaseBelowC: 5, guardCoolSeconds: 1, guardMaxSeconds: 1)
+        XCTAssertEqual(low.guardHoldAboveC, 50)
+        XCTAssertEqual(low.guardReleaseBelowC, 40)
+        XCTAssertEqual(low.guardCoolSeconds, 10)
+        XCTAssertEqual(low.guardMaxSeconds, 60)
+        // Release threshold is forced at least 5 C under the hold threshold.
+        let close = HelperConfig(guardHoldAboveC: 70, guardReleaseBelowC: 68)
+        XCTAssertEqual(close.guardReleaseBelowC, 65)
+        let nan = HelperConfig(guardHoldAboveC: .nan, guardReleaseBelowC: .nan, guardCoolSeconds: .nan, guardMaxSeconds: .nan)
+        XCTAssertEqual(nan, HelperConfig())
+        let off = HelperConfig.decode(from: Data(#"{"guardEnabled":false,"guardHoldAboveC":"hot"}"#.utf8))
+        XCTAssertFalse(off.guardEnabled)
+        XCTAssertEqual(off.guardHoldAboveC, 70)
+    }
 }
