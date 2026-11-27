@@ -30,7 +30,7 @@ final class FanControllerTests: XCTestCase {
         p.setFanPolicy(FanPolicy(mode: .manual, manualRPM: 9999), at: 0)
         p.setFanPolicy(FanPolicy(mode: .manual, manualRPM: 100), at: 1)
         var h = Harness(policy: p)
-        let out = h.step(to: 0, temp: 40)
+        let out = h.settled(temp: 40)
         XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(5349))
         XCTAssertEqual(out.directive(forFan: 1)?.command, .rpm(1350))
     }
@@ -40,10 +40,11 @@ final class FanControllerTests: XCTestCase {
         p.setFanPolicy(FanPolicy(mode: .manual, manualPercent: 0, manualUnit: .percent), at: 0)
         p.setFanPolicy(FanPolicy(mode: .manual, manualPercent: 100, manualUnit: .percent), at: 1)
         var h = Harness(policy: p)
-        let out = h.step(to: 0, temp: 40)
+        let first = h.step(to: -13, temp: 40)
+        XCTAssertTrue(first.directive(forFan: 0)?.changed ?? false, "taking over at the minimum is still a change from auto")
+        let out = h.settled(temp: 40)
         XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(1350))
         XCTAssertEqual(out.directive(forFan: 1)?.command, .rpm(5777))
-        XCTAssertTrue(out.directive(forFan: 0)?.changed ?? false, "taking over at the minimum is still a change from auto")
     }
 
     func testManualUnsetRPMMeansTheMinimumAndPercentUsesEachFansOwnRange() {
@@ -51,7 +52,7 @@ final class FanControllerTests: XCTestCase {
         p.setFanPolicy(FanPolicy(mode: .manual, manualRPM: 0, manualUnit: .rpm), at: 0)
         p.setFanPolicy(FanPolicy(mode: .manual, manualPercent: 50, manualUnit: .percent), at: 1)
         var h = Harness(policy: p)
-        let out = h.step(to: 0, temp: 40)
+        let out = h.settled(temp: 40)
         XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(1350))
         XCTAssertEqual(out.directive(forFan: 1)?.command, .rpm(3564))
     }
@@ -60,10 +61,10 @@ final class FanControllerTests: XCTestCase {
         var p = policy(mode: .manual, linkFans: false)
         p.applyManualRPM(3000, forFan: 0, fans: TestFans.both)
         var asRPM = Harness(policy: p)
-        let rpmCommand = asRPM.step(to: 0, temp: 40).directive(forFan: 0)?.command
+        let rpmCommand = asRPM.settled(temp: 40).directive(forFan: 0)?.command
         p.perFan[0].manualUnit = .percent
         var asPercent = Harness(policy: p)
-        XCTAssertEqual(asPercent.step(to: 0, temp: 40).directive(forFan: 0)?.command, rpmCommand)
+        XCTAssertEqual(asPercent.settled(temp: 40).directive(forFan: 0)?.command, rpmCommand)
     }
 
     // MARK: Link
@@ -73,7 +74,7 @@ final class FanControllerTests: XCTestCase {
         p.setFanPolicy(FanPolicy(mode: .manual, manualRPM: 2000), at: 0)
         p.setFanPolicy(FanPolicy(mode: .manual, manualRPM: 0), at: 1)               // stale value
         var h = Harness(policy: p)
-        let out = h.step(to: 0, temp: 40)
+        let out = h.settled(temp: 40)
         XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(2000))
         XCTAssertEqual(out.directive(forFan: 1)?.command, .rpm(2070))
     }
@@ -83,7 +84,7 @@ final class FanControllerTests: XCTestCase {
         p.setFanPolicy(FanPolicy(mode: .manual, manualRPM: 2000), at: 0)
         p.setFanPolicy(FanPolicy(mode: .manual, manualRPM: 4000), at: 1)
         var h = Harness(policy: p)
-        let out = h.step(to: 0, temp: 40)
+        let out = h.settled(temp: 40)
         XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(2000))
         XCTAssertEqual(out.directive(forFan: 1)?.command, .rpm(4000))
     }
@@ -93,7 +94,7 @@ final class FanControllerTests: XCTestCase {
         p.setFanPolicy(FanPolicy(mode: .manual, manualRPM: 2000), at: 0)
         p.setFanPolicy(FanPolicy(mode: .max), at: 1)
         var h = Harness(policy: p)
-        let out = h.step(to: 0, temp: 40)
+        let out = h.settled(temp: 40)
         XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(2000))
         XCTAssertEqual(out.directive(forFan: 1)?.command, .rpm(5777))
     }
@@ -102,19 +103,37 @@ final class FanControllerTests: XCTestCase {
         var p = policy(mode: .manual, linkFans: true)
         p.applyManualRPM(3000, forFan: 1, fans: TestFans.both)              // user drags the RIGHT slider
         var h = Harness(policy: p)
-        let out = h.step(to: 0, temp: 40)
+        let out = h.settled(temp: 40)
         XCTAssertEqual(out.directive(forFan: 1)?.command, .rpm(3000))
         XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(2840))
     }
 
     // MARK: Max
 
-    func testMaxIsImmediateAndPerFan() {
-        var h = Harness(policy: policy(mode: .max))
-        let out = h.step(to: 0, temp: 40)
+    /// Max ramps like every other mode (it used to jump): from a fan at 1350 RPM to full speed in
+    /// `rampUpSeconds` (6 s), per fan.
+    func testMaxRampsToFullSpeedPerFan() {
+        var h = Harness(policy: policy(mode: .max), fans: TestFans.inputs(actual: 1350))
+        let first = h.step(to: 0, temp: 40)
+        XCTAssertEqual(first.directives.map(\.command), [.rpm(1350), .rpm(1350)])
+        XCTAssertTrue(first.directives.allSatisfy { $0.goalRPM != nil })
+        let mid = h.step(to: 3, temp: 40)
+        XCTAssertTrue(mid.directives.allSatisfy(\.isRamping))
+        let out = h.step(to: 7, temp: 40)
         XCTAssertEqual(out.directives.map(\.command), [.rpm(5349), .rpm(5777)])
         XCTAssertEqual(out.commandsToSend.count, 2)
         XCTAssertFalse(out.directives.contains { $0.isRamping })
+    }
+
+    /// Manual and Max start from the fan's current speed, not from the last stored value.
+    func testManualDoesNotDropAFanThatIsRunningFaster() {
+        var p = policy(mode: .manual, linkFans: false)
+        p.perFan[0].manualRPM = 2000
+        var h = Harness(policy: p, fans: TestFans.inputs(actual: 5000))
+        let first = h.step(to: 0, temp: 40).directive(forFan: 0)!
+        XCTAssertEqual(first.command, .rpm(5000))
+        XCTAssertEqual(first.goalRPM, 2000)
+        XCTAssertEqual(h.step(to: 25, temp: 40).directive(forFan: 0)?.command, .rpm(2000))
     }
 
     // MARK: Boost end to end
@@ -311,7 +330,7 @@ final class FanControllerTests: XCTestCase {
         var p = policy(mode: .manual, linkFans: false)
         p.perFan[0].manualRPM = 3000
         var h = Harness(policy: p, fans: TestFans.inputs(actual: 0))
-        XCTAssertEqual(h.step(to: 0, temp: 70).directive(forFan: 0)?.command, .rpm(3000))
+        XCTAssertEqual(h.settled(temp: 70).directive(forFan: 0)?.command, .rpm(3000))
         var b = p
         b.boost = makeBoost([makeRule(60, 35)])
         b.setMode(.boost, fanCount: 2)
@@ -375,7 +394,7 @@ final class FanControllerTests: XCTestCase {
     func testSpeedCommandsAreRefreshedEveryFiveSeconds() {
         var p = policy(mode: .manual, linkFans: false)
         p.perFan[0].manualRPM = 3000
-        var h = Harness(policy: p)
+        var h = Harness(policy: p, fans: TestFans.inputs(actual: 3000))
         var sendTimes: [Int] = []
         for t in 0...16 where h.step(to: Double(t), temp: 40).directive(forFan: 0)!.shouldSend { sendTimes.append(t) }
         XCTAssertEqual(sendTimes, [0, 5, 10, 15])
@@ -387,17 +406,18 @@ final class FanControllerTests: XCTestCase {
     func testChangedMeansAtLeastOneRPM() {
         var p = policy(mode: .manual, linkFans: false)
         p.perFan[0].manualRPM = 3000
-        var h = Harness(policy: p)
+        var h = Harness(policy: p, fans: TestFans.inputs(actual: 3000))
         _ = h.step(to: 0, temp: 40)
         h.policy.perFan[0].manualRPM = 3001
-        let out = h.step(to: 1, temp: 40).directive(forFan: 0)!
+        _ = h.step(to: 1, temp: 40)
+        let out = h.step(to: 7, temp: 40).directive(forFan: 0)!    // even a 1 RPM ramp takes rampUpSeconds
         XCTAssertTrue(out.changed)
         XCTAssertEqual(out.command, .rpm(3001))
     }
 
     func testMarkNeedsResendFlagsEverythingOnce() {
         var h = Harness(policy: policy(mode: .max))
-        _ = h.step(to: 0, temp: 40)
+        _ = h.settled(temp: 40)
         XCTAssertTrue(h.step(to: 1, temp: 40).commandsToSend.isEmpty)
         h.controller.markNeedsResend()
         let again = h.step(to: 2, temp: 40)
@@ -443,7 +463,7 @@ final class FanControllerTests: XCTestCase {
         let fans = [FanInput(index: 0, limits: FanLimits(min: .nan, max: 5000)),
                     FanInput(index: 1, limits: TestFans.rightLimits)]
         var h = Harness(policy: policy(mode: .max), fans: fans)
-        let out = h.step(to: 0, temp: 40)
+        let out = h.settled(temp: 40)
         XCTAssertEqual(out.directives.map(\.command), [.auto, .rpm(5777)])
     }
 
@@ -456,7 +476,7 @@ final class FanControllerTests: XCTestCase {
 
     func testFansThatDisappearLoseTheirState() {
         var h = Harness(policy: policy(mode: .max))
-        _ = h.step(to: 0, temp: 40)
+        _ = h.settled(temp: 40)
         h.fans = [TestFans.inputs()[1]]
         XCTAssertEqual(h.step(to: 1, temp: 40).directives.map(\.fanIndex), [1])
         h.fans = TestFans.inputs()
@@ -490,7 +510,7 @@ final class FanControllerTests: XCTestCase {
         var h = Harness(policy: policy(mode: .max))
         for t in 0..<30 {
             let out = h.step(to: Double(t), temp: nil)
-            XCTAssertEqual(out.directives.map(\.command), [.rpm(5349), .rpm(5777)])
+            if t >= 7 { XCTAssertEqual(out.directives.map(\.command), [.rpm(5349), .rpm(5777)]) }
         }
     }
 
@@ -594,7 +614,7 @@ final class FanControllerTests: XCTestCase {
             for t in 0..<30 {
                 h.powerW = t < 10 ? 5 : 60
                 let out = h.step(to: Double(t), temp: 40)
-                XCTAssertEqual(out.directives.map(\.command), commands)
+                if t >= 7 { XCTAssertEqual(out.directives.map(\.command), commands) }
                 XCTAssertNil(out.batteryPercent)
                 XCTAssertNil(out.feedforwardPercent)
             }

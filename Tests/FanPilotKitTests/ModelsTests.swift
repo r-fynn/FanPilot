@@ -390,4 +390,26 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(settings.policy.battery, BatterySettings())
         XCTAssertEqual(settings.schemaVersion, 1)
     }
+
+    // MARK: Highest automatic fan speed
+
+    func testMaxAutoPercentDefaultsRoundTripsAndClamps() throws {
+        XCTAssertEqual(Policy().maxAutoPercent, 100)
+        let old = try JSONDecoder().decode(Policy.self, from: Data("{}".utf8))
+        XCTAssertEqual(old.maxAutoPercent, 100, "missing key")
+        let bad = try JSONDecoder().decode(Policy.self, from: Data(#"{"maxAutoPercent": "high"}"#.utf8))
+        XCTAssertEqual(bad.maxAutoPercent, 100, "wrong type")
+
+        var p = Policy()
+        p.maxAutoPercent = 75
+        let back = try JSONDecoder().decode(Policy.self, from: JSONEncoder().encode(p))
+        XCTAssertEqual(back.maxAutoPercent, 75)
+
+        p.maxAutoPercent = 10
+        XCTAssertEqual(p.normalized().maxAutoPercent, 40)
+        p.maxAutoPercent = 500
+        XCTAssertEqual(p.normalized().maxAutoPercent, 100)
+        p.maxAutoPercent = .nan
+        XCTAssertEqual(p.normalized().maxAutoPercent, 100)
+    }
 }

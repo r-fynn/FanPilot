@@ -430,15 +430,19 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
     public var target: TargetSettings
     public var battery: BatterySettings
     public var feedforward: FeedforwardSettings
+    /// Ceiling for the combined demand of Boost, Curve, Target and Smart Cooling (percent of the
+    /// fan range). Sustained 100 % wears fans for little gain. Emergencies, Manual and Max ignore it.
+    public var maxAutoPercent: Double
 
     public static let defaultTargetTempC: Double = 80
     public static let targetTempRange: ClosedRange<Double> = 50...90
+    public static let maxAutoPercentRange: ClosedRange<Double> = 40...100
 
     public init(perFan: [FanPolicy] = [], linkFans: Bool = true,
                 boost: BoostSettings = BoostSettings(), curve: CurveSettings = CurveSettings(),
                 targetTempC: Double = Policy.defaultTargetTempC,
                 target: TargetSettings = TargetSettings(), battery: BatterySettings = BatterySettings(),
-                feedforward: FeedforwardSettings = FeedforwardSettings()) {
+                feedforward: FeedforwardSettings = FeedforwardSettings(), maxAutoPercent: Double = 100) {
         self.perFan = perFan
         self.linkFans = linkFans
         self.boost = boost
@@ -447,10 +451,11 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
         self.target = target
         self.battery = battery
         self.feedforward = feedforward
+        self.maxAutoPercent = maxAutoPercent
     }
 
     private enum CodingKeys: String, CodingKey {
-        case perFan, linkFans, boost, curve, targetTempC, target, battery, feedforward
+        case perFan, linkFans, boost, curve, targetTempC, target, battery, feedforward, maxAutoPercent
     }
 
     public init(from decoder: Decoder) throws {
@@ -474,7 +479,8 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
                   targetTempC: c.value(.targetTempC, default: Policy.defaultTargetTempC),
                   target: c.value(.target, default: TargetSettings()),
                   battery: c.value(.battery, default: BatterySettings()),
-                  feedforward: c.value(.feedforward, default: FeedforwardSettings()))
+                  feedforward: c.value(.feedforward, default: FeedforwardSettings()),
+                  maxAutoPercent: c.value(.maxAutoPercent, default: 100))
     }
 
     /// Policy of fan `index`; the default (auto) if none is stored.
@@ -518,6 +524,7 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
         copy.battery = copy.battery.normalized()
         copy.feedforward = copy.feedforward.normalized()
         copy.targetTempC = sanitized(copy.targetTempC, in: Self.targetTempRange, fallback: Self.defaultTargetTempC)
+        copy.maxAutoPercent = sanitized(copy.maxAutoPercent, in: Self.maxAutoPercentRange, fallback: 100)
         return copy
     }
 }

@@ -71,6 +71,40 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(bad.subjects, ["Tg08"], "Other sensors are not judged")
     }
 
+    func testParkedCPUSensorsAreNotAFaultWhileOneCPUSensorWorks() {
+        func r(_ key: String, _ area: SensorArea, _ v: Double, valid: Bool) -> SensorReading {
+            SensorReading(sensor: .smc(key: key, name: key, area: area), value: v, valid: valid)
+        }
+        let some = SensorDiagnostics.evaluate(readings: [r("Tp01", .cpu, 45, valid: true), r("Tp05", .cpu, .nan, valid: false),
+                                                         r("Tp09", .cpu, 0, valid: false)])
+        XCTAssertEqual(some.status, .ok)
+        let none = SensorDiagnostics.evaluate(readings: [r("Tp01", .cpu, 0, valid: false), r("Tp05", .cpu, .nan, valid: false)])
+        XCTAssertEqual(none.status, .warning)
+        XCTAssertEqual(none.subjects, ["Tp01", "Tp05"])
+        let mixed = SensorDiagnostics.evaluate(readings: [r("Tp01", .cpu, 45, valid: true), r("Tp05", .cpu, 0, valid: false),
+                                                          r("Tg08", .gpu, 0, valid: false)])
+        XCTAssertEqual(mixed.subjects, ["Tg08"])
+    }
+
+    func testBatteryMeasuredOnM4Pro() {
+        let registry: [String: Any] = [
+            "BatteryInstalled": true, "AppleRawMaxCapacity": 6065, "NominalChargeCapacity": 6217, "DesignCapacity": 6249,
+            "MaxCapacity": 100, "PermanentFailureStatus": 0,
+            "BatteryData": ["DesignCapacity": 6249, "MaxCapacity": 100],
+        ]
+        let info = BatteryReader.parse(registry: registry,
+                                       powerSource: ["BatteryHealth": "Check Battery", "BatteryHealthCondition": ""])
+        XCTAssertEqual(info.healthPercent, 97)
+        XCTAssertEqual(info.condition, "Normal")
+        XCTAssertTrue(info.isHealthy)
+
+        var failed = registry
+        failed["PermanentFailureStatus"] = 1
+        let bad = BatteryReader.parse(registry: failed, powerSource: ["BatteryHealthCondition": ""])
+        XCTAssertEqual(bad.condition, "Permanent Failure")
+        XCTAssertFalse(bad.isHealthy)
+    }
+
     func testBatteryParsingAppleSilicon() {
         let registry: [String: Any] = [
             "BatteryInstalled": true, "CycleCount": 7, "DesignCycleCount9C": 1000, "CurrentCapacity": 80, "MaxCapacity": 100,

@@ -99,14 +99,16 @@ public enum FanDiagnostics {
 }
 
 public enum SensorDiagnostics {
-    /// Judges the temperature sensors: every sensor outside "Other" should have a valid reading.
+    /// Judges the temperature sensors: every sensor outside "Other" should have a valid reading (CPU sensors: at least one).
     public static func evaluate(readings: [SensorReading]) -> DiagnosticResult {
         let shown = readings.filter { $0.sensor.area != .other }
         guard !shown.isEmpty else {
             return DiagnosticResult(status: .warning, message: "No temperature sensors found. Resetting the SMC may help.")
         }
-        // A parked CPU core reads NaN (SMCSensorReader.readValue); that is normal, not a fault.
-        let invalid = shown.filter { !$0.valid && !($0.sensor.area == .cpu && $0.value.isNaN) }.map { $0.sensor.name }
+        // Apple Silicon parks idle CPU clusters and their keys then read placeholders, 0 or fail
+        // transiently. CPU sensors only count as a fault when none of them is valid.
+        let cpuWorks = shown.contains { $0.sensor.area == .cpu && $0.valid }
+        let invalid = shown.filter { !$0.valid && !($0.sensor.area == .cpu && cpuWorks) }.map { $0.sensor.name }
         guard invalid.isEmpty else {
             let preview = invalid.prefix(5).joined(separator: ", ")
             let more = invalid.count > 5 ? " and \(invalid.count - 5) more" : ""

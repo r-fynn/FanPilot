@@ -35,7 +35,8 @@ public struct TargetEngine: Equatable, Sendable {
     /// Percent to demand (0...100), or nil until a temperature has been seen. With no readable
     /// temperature the last output is held (changing the gains never resets the integrator); `FanController` releases the fans after its blind timeout.
     public mutating func evaluate(targetC: Double, settings rawSettings: TargetSettings = TargetSettings(),
-                          temps: TemperatureInputs) -> Double? {
+                          temps: TemperatureInputs, maxPercent: Double = 100) -> Double? {
+        let ceiling = maxPercent.isNaN ? 100 : Swift.min(Swift.max(maxPercent, 0), 100)
         let settings = rawSettings.normalized()
         guard let temp = temps.emergencyTemperature, lastSampleAt != temps.sampledAt else { return percent }
         let dt = lastSampleAt.map { Swift.min(Swift.max(temps.sampledAt - $0, 0), Self.maxStepSeconds) } ?? 0
@@ -45,13 +46,13 @@ public struct TargetEngine: Equatable, Sendable {
 
         let error = smoothed - targetC
         let p = settings.proportionalGain * error
-        // Anti-windup: no more integral while the output is already pinned at 100% and still too hot.
+        // Anti-windup: no more integral while the output is already pinned at the ceiling (`maxPercent`, normally 100%) and still too hot.
         // Below the target it always drains (clamped at 0), so the fans come back down.
-        if !(p + integral >= 100 && error > 0) {
+        if !(p + integral >= ceiling && error > 0) {
             integral = Swift.min(Swift.max(integral + settings.integralGain * error * dt, 0), 100)
         }
 
-        let out = Swift.min(Swift.max(p + integral, 0), 100)
+        let out = Swift.min(Swift.max(p + integral, 0), ceiling)
         percent = out
         return out
     }

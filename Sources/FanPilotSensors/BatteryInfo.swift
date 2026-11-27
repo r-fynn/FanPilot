@@ -65,8 +65,10 @@ public enum BatteryReader {
 
         // Apple Silicon keeps capacities in mAh inside `BatteryData`; Intel keeps them at top level.
         let design = int(data, "DesignCapacity") ?? int(p, "DesignCapacity")
-        var maximum = int(data, "NominalChargeCapacity") ?? int(p, "NominalChargeCapacity")
-            ?? int(p, "AppleRawMaxCapacity")
+        // `AppleRawMaxCapacity` is what System Settings uses for "Maximum Capacity"; the nominal
+        // figure is a calibrated value that reads higher (6217 vs 6065 of 6249 on an M4 Pro).
+        var maximum = int(p, "AppleRawMaxCapacity") ?? int(data, "AppleRawMaxCapacity")
+            ?? int(data, "NominalChargeCapacity") ?? int(p, "NominalChargeCapacity")
         if maximum == nil, let legacy = int(p, "MaxCapacity"), legacy > 100 { maximum = legacy }
         var health: Int?
         if let design, design > 0, let maximum, maximum > 0 {
@@ -75,13 +77,16 @@ public enum BatteryReader {
 
         var condition: String?
         if let powerSource {
-            let reported = powerSource["BatteryHealthCondition"] as? String
-            let overall = powerSource["BatteryHealth"] as? String
-            if let reported, !reported.isEmpty {
-                condition = reported
-            } else if let overall {
+            if let reported = powerSource["BatteryHealthCondition"] as? String {
+                // Present but empty means no problem; the legacy `BatteryHealth` key is unreliable
+                // ("Check Battery" on a healthy 97 % pack) and ignored.
+                condition = reported.isEmpty ? "Normal" : reported
+            } else if let overall = powerSource["BatteryHealth"] as? String {
                 condition = overall == "Good" ? "Normal" : overall
             }
+        }
+        if let failure = int(p, "PermanentFailureStatus"), failure != 0 {
+            condition = "Permanent Failure"
         }
         if condition == nil, let health {
             condition = health >= 80 ? "Normal" : "Service Recommended"

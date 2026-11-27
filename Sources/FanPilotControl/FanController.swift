@@ -51,11 +51,12 @@ public struct ControllerOutput: Equatable, Sendable {
 ///
 /// Modes per fan:
 /// - auto: `.auto`.
-/// - manual: the stored RPM or percent (percent 0 = the fan minimum). With `linkFans`, fans in
+/// - manual: the stored RPM or percent (percent 0 = the fan minimum), reached through the same
+///   ramp as the demand modes (never released to auto by itself). With `linkFans`, fans in
 ///   manual mode follow the lowest-index manual fan by normalized position, so a stale or
 ///   hand-edited policy cannot drive linked fans apart. See `Policy.applyManualRPM` for the edit
 ///   side.
-/// - max: the fan maximum, immediately.
+/// - max: the fan maximum, reached through the ramp (never released).
 /// - boost: `BoostEngine` rules, then ramp and release (`DemandFollower`).
 /// - curve: `CurveEngine`, then the same ramp and release. A curve value of exactly 0% means "no
 ///   demand" and is released to auto after the usual delay; the ramp times and release delay
@@ -149,6 +150,7 @@ public struct FanController: Sendable {
         fanStates = fanStates.filter { inputs[$0.key] != nil }
 
         let emergency = temps.emergencyTemperature.map { $0 >= configuration.emergencyThresholdC } ?? false
+        let autoCap = policy.maxAutoPercent.isFinite ? min(max(policy.maxAutoPercent, 40), 100) : 100
 
         if temps.hasData {
             blindSince = nil
@@ -168,10 +170,10 @@ public struct FanController: Sendable {
             modes[index] = mode
             var state = fanStates[index] ?? FanState()
             if state.mode != mode {
-                // Boost <-> Curve keeps the follower so the fan keeps its speed and ramps on;
-                // anything else starts fresh from where the fan is.
-                let staysDemandDriven = Self.isDemandDriven(state.mode) && Self.isDemandDriven(mode)
-                if !staysDemandDriven { state.follower.reset() }
+                // Any switch between controlled modes keeps the follower so the fan keeps its
+                // speed and ramps on; from or to Auto it starts fresh from where the fan is.
+                let staysControlled = Self.isControlled(state.mode) && Self.isControlled(mode)
+                if !staysControlled { state.follower.reset() }
                 state.mode = mode
             }
             fanStates[index] = state
@@ -204,7 +206,8 @@ public struct FanController: Sendable {
         } else {
             let goal = min(max(policy.targetTempC, Policy.targetTempRange.lowerBound), Policy.targetTempRange.upperBound)
             targetPercent = target.evaluate(targetC: goal.isFinite ? goal : Policy.defaultTargetTempC,
-                                            settings: policy.target, temps: temps)
+                                            settings: policy.target, temps: temps,
+                                            maxPercent: emergency ? 100 : autoCap)
         }
         let targetDemand: Double? = (targetPercent ?? 0) > 0 ? targetPercent : nil
 
@@ -238,15 +241,25 @@ public struct FanController: Sendable {
             var goal: Double?
             switch mode {
             case .auto:
+                // Released immediately. Measured: macOS then drops the fan target to the minimum for
+                // about 3 s before choosing its own speed (7400 -> 2604 RPM, back to ~4950 RPM).
+                // Not smoothed here; the other mode switches never go through auto for this reason.
                 command = .auto
             case .manual:
-                let target = manualTargets[index] ?? fan.limits.min
-                command = .rpm(target)
-                goal = target
+                // Explicit user choices: never capped, never released, but they ramp like the
+                // other modes so a switch (Target 7800 -> Manual 4900) does not jump the fan.
+                let wanted = manualTargets[index] ?? fan.limits.min
+                command = state.follower.update(
+                    demandPercent: RPMMath.percent(forRPM: wanted, limits: fan.limits), limits: fan.limits,
+                    startRPM: Self.takeoverStartRPM(state: state, fan: fan),
+                    parameters: parameters, now: now, snapUp: emergency)
+                goal = state.follower.goalRPM
             case .max:
-                let target = RPMMath.validated(fan.limits.max, limits: fan.limits)
-                command = .rpm(target)
-                goal = target
+                command = state.follower.update(
+                    demandPercent: 100, limits: fan.limits,
+                    startRPM: Self.takeoverStartRPM(state: state, fan: fan),
+                    parameters: parameters, now: now, snapUp: emergency)
+                goal = state.follower.goalRPM
             case .boost, .curve, .target:
                 if sensorsLost {
                     state.follower.reset()
@@ -259,6 +272,8 @@ public struct FanController: Sendable {
                     default: demand = targetDemand
                     }
                     demand = [demand, batteryPercent, feedforwardPercent].compactMap { $0 }.max()
+                    // Ceiling for automatic speed; an emergency may use everything.
+                    if !emergency { demand = demand.map { Swift.min($0, autoCap) } }
                     command = state.follower.update(
                         demandPercent: demand, limits: fan.limits,
                         startRPM: Self.takeoverStartRPM(state: state, fan: fan),
@@ -306,8 +321,10 @@ public struct FanController: Sendable {
         return (changed, shouldSend)
     }
 
-    private static func isDemandDriven(_ mode: ControlMode?) -> Bool {
-        mode == .boost || mode == .curve || mode == .target
+    /// Modes whose speed comes from a `DemandFollower` (everything but Auto).
+    private static func isControlled(_ mode: ControlMode?) -> Bool {
+        guard let mode else { return false }
+        return mode != .auto
     }
 
     /// Where a ramp begins when a fan is taken over: the speed we last commanded if we already

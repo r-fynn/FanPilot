@@ -78,6 +78,14 @@ struct Harness {
                                  powerW: powerW, now: t)
     }
 
+    /// Manual and Max ramp like every other mode (6 s up by default): runs the ticks at -12...-1 s
+    /// and returns the output at t = 0, where the fans have reached their goal and hold it.
+    @discardableResult
+    mutating func settled(temp celsius: Double?) -> ControllerOutput {
+        for t in -12..<0 { step(to: Double(t), temp: celsius) }
+        return step(to: 0, temp: celsius)
+    }
+
     @discardableResult
     mutating func step(to t: TimeInterval, temps: TemperatureInputs) -> ControllerOutput {
         now = t
