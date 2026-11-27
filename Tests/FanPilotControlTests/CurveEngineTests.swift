@@ -147,7 +147,26 @@ final class CurveEngineTests: XCTestCase {
         let s = settings()
         XCTAssertNil(engine.evaluate(settings: s, temps: .none).percent)
         XCTAssertEqual(engine.evaluate(settings: s, temps: temp(70, at: 1)).percent!, 70, accuracy: 1e-9)
-        XCTAssertEqual(engine.evaluate(settings: s, temps: .none).percent!, 70, accuracy: 1e-9)
+        XCTAssertEqual(engine.evaluate(settings: s, temps: .none).percent!, 70, accuracy: 1e-9, "dark: hold")
+        // Another sensor still reports: the held value is trusted for staleAfterSeconds only.
+        let other = { (t: TimeInterval) in TemperatureInputs(sampledAt: t, computerAverage: 40, sensors: ["x": 40]) }
+        XCTAssertEqual(engine.evaluate(settings: s, temps: other(10.9)).percent!, 70, accuracy: 1e-9)
+        let released = engine.evaluate(settings: s, temps: other(11))
+        XCTAssertNil(released.percent, "stale after 10 s")
+        XCTAssertNil(engine.smoothedTempC)
+        XCTAssertNil(engine.evaluate(settings: s, temps: .none).percent, "nothing held any more")
+    }
+
+    func testAStaleSensorReleasesAndTheCurveRestartsWhenItReturns() {
+        var engine = CurveEngine()
+        let s = settings()
+        _ = engine.evaluate(settings: s, temps: temp(70, at: 0))
+        let other = { (t: TimeInterval) in TemperatureInputs(sampledAt: t, computerAverage: 40) }
+        XCTAssertNil(engine.evaluate(settings: s, temps: other(CurveEngine.staleAfterSeconds)).percent)
+        // The sensor comes back cooler: no memory of the old 70 C.
+        XCTAssertEqual(engine.evaluate(settings: s, temps: temp(55, at: 12)).percent!, 20, accuracy: 1e-9)
+        // Still dark overall after that: hold, as before.
+        XCTAssertEqual(engine.evaluate(settings: s, temps: .none).percent!, 20, accuracy: 1e-9)
     }
 
     func testEmptyPointsFallBackToTheDefaultCurve() {

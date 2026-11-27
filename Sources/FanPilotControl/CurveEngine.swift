@@ -31,6 +31,11 @@ public struct CurveEngine: Equatable, Sendable {
     public private(set) var heldPercent: Double?
     private var source: SensorSelector?
     private var lastSampleAt: TimeInterval?
+    private var lastValueSampledAt: TimeInterval?
+
+    /// The selected sensor missing this long while others still report resets the engine (no
+    /// output) instead of holding a stale temperature. Mirrors `BoostEngine.sensorSilenceLimitSeconds`.
+    public static let staleAfterSeconds: TimeInterval = 10
 
     public init() {}
 
@@ -47,13 +52,21 @@ public struct CurveEngine: Equatable, Sendable {
 
         if let temp = temps.value(for: settings.source), lastSampleAt != temps.sampledAt {
             lastSampleAt = temps.sampledAt
+            lastValueSampledAt = temps.sampledAt
             if let previous = smoothedTempC {
                 smoothedTempC = previous + settings.emaAlpha * (temp - previous)
             } else {
                 smoothedTempC = temp
             }
         }
-        // No temperature yet, or the sensor went dark: hold what we had (nil if nothing).
+        if temps.value(for: settings.source) == nil, temps.hasData,
+           let seen = lastValueSampledAt, temps.sampledAt - seen >= Self.staleAfterSeconds {
+            // Our sensor is gone while others still report: stop trusting the old value.
+            reset()
+            source = settings.source
+            return CurveOutput()
+        }
+        // No temperature yet, or everything went dark: hold what we had (nil if nothing).
         guard let smoothed = smoothedTempC else { return CurveOutput() }
 
         let points = settings.sortedPoints

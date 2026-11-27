@@ -322,4 +322,72 @@ final class ModelsTests: XCTestCase {
                              "one lost heartbeat must not expire the lease")
         XCTAssertLessThanOrEqual(Constants.defaultLeaseSeconds, Constants.defaultLeaseMaxSeconds)
     }
+
+    // MARK: Battery, feedforward and target settings
+
+    func testNewSettingsDefaults() {
+        XCTAssertEqual(BatterySettings(), BatterySettings(enabled: true, startC: 35, fullC: 42, maxPercent: 60))
+        XCTAssertEqual(FeedforwardSettings(), FeedforwardSettings(enabled: true, deadbandW: 3, percentPerWatt: 3,
+                                                                  maxPercent: 60, fastTauS: 2, slowTauS: 30))
+        XCTAssertEqual(TargetSettings(), TargetSettings(proportionalGain: 8, integralGain: 0.3, emaAlpha: 0.3))
+        let p = Policy()
+        XCTAssertEqual(p.battery, BatterySettings())
+        XCTAssertEqual(p.feedforward, FeedforwardSettings())
+        XCTAssertEqual(p.target, TargetSettings())
+    }
+
+    func testNewSettingsRoundTrip() throws {
+        var p = Policy()
+        p.battery = BatterySettings(enabled: false, startC: 30, fullC: 44, maxPercent: 80)
+        p.feedforward = FeedforwardSettings(enabled: false, deadbandW: 5, percentPerWatt: 4, maxPercent: 70,
+                                            fastTauS: 3, slowTauS: 40)
+        p.target = TargetSettings(proportionalGain: 12, integralGain: 0.5, emaAlpha: 0.6)
+        let back = try JSONDecoder().decode(Policy.self, from: JSONEncoder().encode(p))
+        XCTAssertEqual(back, p)
+    }
+
+    func testNewSettingsNormalizationClamps() {
+        let b = BatterySettings(enabled: true, startC: 5, fullC: 10, maxPercent: 400).normalized()
+        XCTAssertEqual(b.startC, 25)
+        XCTAssertEqual(b.fullC, 26)
+        XCTAssertEqual(b.maxPercent, 100)
+        XCTAssertEqual(BatterySettings(startC: 80, fullC: 90).normalized().startC, 50)
+        XCTAssertEqual(BatterySettings(startC: 80, fullC: 90).normalized().fullC, 60)
+        XCTAssertEqual(BatterySettings(startC: .nan, fullC: .nan, maxPercent: .nan).normalized(), BatterySettings())
+
+        let f = FeedforwardSettings(deadbandW: -1, percentPerWatt: 99, maxPercent: -5, fastTauS: 0, slowTauS: 1).normalized()
+        XCTAssertEqual(f.deadbandW, 0)
+        XCTAssertEqual(f.percentPerWatt, 20)
+        XCTAssertEqual(f.maxPercent, 0)
+        XCTAssertEqual(f.fastTauS, 0.5)
+        XCTAssertEqual(f.slowTauS, 5)
+        let slow = FeedforwardSettings(fastTauS: 20, slowTauS: 10).normalized()
+        XCTAssertEqual(slow.slowTauS, 40, "at least twice the fast one")
+        XCTAssertEqual(FeedforwardSettings(deadbandW: .nan, slowTauS: .infinity).normalized(), FeedforwardSettings())
+
+        let t = TargetSettings(proportionalGain: 0, integralGain: 9, emaAlpha: 0).normalized()
+        XCTAssertEqual(t.proportionalGain, 0.5)
+        XCTAssertEqual(t.integralGain, 5)
+        XCTAssertEqual(t.emaAlpha, 0.05)
+        XCTAssertEqual(TargetSettings(proportionalGain: 99).normalized().proportionalGain, 50)
+
+        let p = Policy(target: TargetSettings(proportionalGain: 99), battery: BatterySettings(maxPercent: 300)).normalized()
+        XCTAssertEqual(p.target.proportionalGain, 50)
+        XCTAssertEqual(p.battery.maxPercent, 100)
+    }
+
+    func testOldPolicyJSONWithoutTheNewKeysDecodesToDefaults() throws {
+        let old = #"{"linkFans":false,"targetTempC":75,"perFan":[{"mode":"curve"}]}"#
+        let p = try JSONDecoder().decode(Policy.self, from: Data(old.utf8))
+        XCTAssertEqual(p.battery, BatterySettings())
+        XCTAssertEqual(p.feedforward, FeedforwardSettings())
+        XCTAssertEqual(p.target, TargetSettings())
+        XCTAssertEqual(p.targetTempC, 75)
+        let partial = try JSONDecoder().decode(Policy.self, from: Data(#"{"battery":{"startC":30},"target":{}}"#.utf8))
+        XCTAssertEqual(partial.battery, BatterySettings(startC: 30))
+        XCTAssertEqual(partial.target, TargetSettings())
+        let settings = AppSettings.decode(from: Data(#"{"schemaVersion":1}"#.utf8))
+        XCTAssertEqual(settings.policy.battery, BatterySettings())
+        XCTAssertEqual(settings.schemaVersion, 1)
+    }
 }

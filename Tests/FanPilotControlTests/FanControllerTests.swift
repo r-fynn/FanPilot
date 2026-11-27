@@ -494,6 +494,113 @@ final class FanControllerTests: XCTestCase {
         }
     }
 
+    // MARK: Battery and feedforward
+
+    private func coolCurvePolicy(mode: ControlMode = .curve) -> Policy {
+        var p = policy(mode: mode, boost: makeBoost([makeRule(60, 100)], up: 1, down: 1, release: 5))
+        p.curve = CurveSettings(emaAlpha: 1)            // default points: 0% up to 45 C
+        p.battery = BatterySettings(enabled: true, startC: 35, fullC: 40, maxPercent: 50)
+        return p
+    }
+
+    private func settle(_ h: inout Harness, from: Int = 0, to: Int = 6, temp: Double = 40) -> ControllerOutput {
+        var out = ControllerOutput(directives: [], emergency: false, sensorsLost: false, activeBoostRuleIDs: [])
+        for t in from...to { out = h.step(to: Double(t), temp: temp) }
+        return out
+    }
+
+    func testAWarmBatteryRaisesTheFansInEveryDemandMode() {
+        for mode in [ControlMode.curve, .boost, .target] {
+            var p = coolCurvePolicy(mode: mode)
+            p.targetTempC = 80
+            var h = Harness(policy: p, fans: TestFans.inputs(actual: 0))
+            let cool = settle(&h)
+            XCTAssertEqual(cool.directives.map(\.command), [.auto, .auto], "\(mode): cool and no battery demand")
+            XCTAssertNil(cool.batteryPercent)
+            h.batteryC = 45                                  // past fullC: 50%
+            let out = settle(&h, from: 7, to: 14)
+            XCTAssertEqual(out.batteryPercent ?? 0, 50, accuracy: 1e-9, "\(mode)")
+            XCTAssertEqual(out.directive(forFan: 0)?.goalRPM ?? 0, 1350 + 0.5 * 3999, accuracy: 1, "\(mode)")
+            guard case .rpm(let rpm)? = out.directive(forFan: 0)?.command else { return XCTFail("\(mode): expected a speed") }
+            XCTAssertGreaterThan(rpm, 3000, "\(mode)")
+        }
+    }
+
+    func testTheDemandsCombineByMaximum() {
+        var p = coolCurvePolicy()
+        p.curve = CurveSettings(points: [CurvePoint(tempC: 0, percent: 30), CurvePoint(tempC: 100, percent: 30)],
+                                emaAlpha: 1)
+        var h = Harness(policy: p, fans: TestFans.inputs(actual: 0))
+        let curveOnly = settle(&h)
+        XCTAssertEqual(curveOnly.directive(forFan: 0)?.goalRPM ?? 0, 1350 + 0.3 * 3999, accuracy: 1)
+        h.batteryC = 45                                      // 50% beats 30%
+        let both = settle(&h, from: 7, to: 14)
+        XCTAssertEqual(both.curvePercent ?? 0, 30, accuracy: 1e-9)
+        XCTAssertEqual(both.batteryPercent ?? 0, 50, accuracy: 1e-9)
+        XCTAssertEqual(both.directive(forFan: 0)?.goalRPM ?? 0, 1350 + 0.5 * 3999, accuracy: 1)
+        h.batteryC = 36                                      // 10% loses to 30%
+        let low = settle(&h, from: 15, to: 25)
+        XCTAssertEqual(low.directive(forFan: 0)?.goalRPM ?? 0, 1350 + 0.3 * 3999, accuracy: 1)
+    }
+
+    func testWithNoDemandAtAllTheFanStillReleasesToAuto() {
+        var h = Harness(policy: coolCurvePolicy(), fans: TestFans.inputs(actual: 0))
+        h.batteryC = 45
+        _ = settle(&h, to: 6)
+        h.batteryC = 30                                      // battery cooled: nothing wanted any more
+        var out = settle(&h, from: 7, to: 9)
+        out = settle(&h, from: 10, to: 30)
+        XCTAssertEqual(out.directives.map(\.command), [.auto, .auto])
+        XCTAssertNil(out.batteryPercent)
+    }
+
+    func testFeedforwardRaisesTheFansOnAPowerStepWhileTheTemperatureIsCool() {
+        var h = Harness(policy: coolCurvePolicy(), fans: TestFans.inputs(actual: 0))
+        h.powerW = 5
+        let steady = settle(&h, to: 10)
+        XCTAssertNil(steady.feedforwardPercent)
+        XCTAssertEqual(steady.directives.map(\.command), [.auto, .auto])
+        h.powerW = 35
+        let out = settle(&h, from: 11, to: 14)
+        XCTAssertGreaterThan(out.feedforwardPercent ?? 0, 20)
+        guard case .rpm(let rpm)? = out.directive(forFan: 0)?.command else { return XCTFail("expected a speed") }
+        XCTAssertGreaterThan(rpm, 1350)
+        XCTAssertNil(out.batteryPercent)
+    }
+
+    func testLostSensorsStillReleaseToAutoDespiteTheExtraDemands() {
+        var h = Harness(policy: coolCurvePolicy(), fans: TestFans.inputs(actual: 1350))
+        h.powerW = 5
+        for t in 0..<10 { _ = h.step(to: Double(t), temp: nil) }
+        h.powerW = 35
+        let out = h.step(to: 10, temp: nil)
+        XCTAssertTrue(out.sensorsLost)
+        XCTAssertEqual(out.directives.map(\.command), [.auto, .auto])
+        XCTAssertNil(out.feedforwardPercent)
+    }
+
+    func testAutoManualAndMaxIgnoreBatteryAndPower() {
+        var manual = policy(mode: .manual, linkFans: false)
+        manual.perFan[0].manualRPM = 2000
+        manual.perFan[1].manualRPM = 2500
+        let expected: [(Policy, [FanCommand])] = [
+            (policy(mode: .auto), [.auto, .auto]),
+            (manual, [.rpm(2000), .rpm(2500)]),
+            (policy(mode: .max), [.rpm(5349), .rpm(5777)]),
+        ]
+        for (p, commands) in expected {
+            var h = Harness(policy: p, fans: TestFans.inputs(actual: 0))
+            h.batteryC = 55
+            for t in 0..<30 {
+                h.powerW = t < 10 ? 5 : 60
+                let out = h.step(to: Double(t), temp: 40)
+                XCTAssertEqual(out.directives.map(\.command), commands)
+                XCTAssertNil(out.batteryPercent)
+                XCTAssertNil(out.feedforwardPercent)
+            }
+        }
+    }
+
     // MARK: Robustness
 
     func testGarbagePolicyValuesCannotProduceUnsafeSpeeds() {
@@ -542,6 +649,8 @@ final class FanControllerTests: XCTestCase {
                     h.policy.setMode(ControlMode.allCases.randomElement(using: &rng)!, fanCount: 2)
                 }
                 let dark = Int.random(in: 0..<15, using: &rng) == 0
+                h.batteryC = Int.random(in: 0..<3, using: &rng) == 0 ? nil : Double.random(in: 20...60, using: &rng)
+                h.powerW = Int.random(in: 0..<4, using: &rng) == 0 ? nil : Double.random(in: -5...80, using: &rng)
                 let out = h.step(to: t, temp: dark ? nil : celsius)
                 for d in out.directives {
                     assertSafe(d)
