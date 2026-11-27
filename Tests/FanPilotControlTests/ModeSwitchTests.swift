@@ -17,7 +17,8 @@ final class ModeSwitchTests: XCTestCase {
     }
 
     func testSwitchingBetweenControlledModesNeverReleasesAndNeverJumps() {
-        let boost = BoostSettings().normalized()
+        // The ramp times the policy under test uses (not the shipped defaults, which are slower).
+        let boost = makePolicy(.manual).boost.normalized()
         for a in modes {
             for b in modes where a != b {
                 var h = Harness(policy: makePolicy(a), fans: TestFans.inputs(actual: 5000))

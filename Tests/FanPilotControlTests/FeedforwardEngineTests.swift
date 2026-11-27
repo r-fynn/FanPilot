@@ -3,10 +3,13 @@ import FanPilotKit
 @testable import FanPilotControl
 
 final class FeedforwardEngineTests: XCTestCase {
-    private let s = FeedforwardSettings()
+    /// The engine's behavior is tested with the original, more eager tuning (3 W deadband, 60 %
+    /// cap); the shipped defaults are calmer (`testCalmerDefaultsIgnoreAnLLMSizedStep`).
+    private static let eager = FeedforwardSettings(deadbandW: 3, maxPercent: 60)
+    private let s = FeedforwardEngineTests.eager
 
     /// Steady 5 W for 10 s, then `watts` at t = 11; returns the engine and that first output.
-    private func stepped(to watts: Double, settings: FeedforwardSettings = FeedforwardSettings())
+    private func stepped(to watts: Double, settings: FeedforwardSettings = FeedforwardEngineTests.eager)
         -> (engine: FeedforwardEngine, first: Double?) {
         var engine = FeedforwardEngine()
         for t in 0...10 { _ = engine.evaluate(powerW: 5, settings: settings, now: Double(t)) }
@@ -17,6 +20,18 @@ final class FeedforwardEngineTests: XCTestCase {
     func testSteadyPowerDemandsNothing() {
         var engine = FeedforwardEngine()
         for t in 0..<120 { XCTAssertNil(engine.evaluate(powerW: 20, settings: s, now: Double(t))) }
+    }
+
+    func testCalmerDefaultsIgnoreSmallStepsAndCapLow() {
+        let calm = FeedforwardSettings()
+        var small = FeedforwardEngine()
+        for t in 0...10 { _ = small.evaluate(powerW: 5, settings: calm, now: Double(t)) }
+        // A 7 W swing (token generation flickering) stays inside the 8 W deadband.
+        XCTAssertNil(small.evaluate(powerW: 12, settings: calm, now: 11))
+        XCTAssertNil(small.evaluate(powerW: 12, settings: calm, now: 12))
+
+        var (big, _) = stepped(to: 200, settings: calm)
+        XCTAssertEqual(big.evaluate(powerW: 200, settings: calm, now: 12) ?? 0, 30, accuracy: 1e-9, "capped at 30 %")
     }
 
     func testFirstSampleOnlySeeds() {
@@ -46,7 +61,7 @@ final class FeedforwardEngineTests: XCTestCase {
         var (small, smallOut) = stepped(to: 7)               // inside the 3 W deadband
         XCTAssertNil(smallOut)
         XCTAssertNil(small.evaluate(powerW: 7, settings: s, now: 12))
-        var capped = FeedforwardSettings()
+        var capped = s
         capped.maxPercent = 40
         var (big, out) = stepped(to: 200, settings: capped)
         XCTAssertEqual(out ?? 0, 40, accuracy: 1e-9)

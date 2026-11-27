@@ -265,9 +265,14 @@ final class FanControllerTests: XCTestCase {
     func testEmergencyNeverSnapsDownAndLeavesManualAlone() {
         var h = Harness(policy: policy(mode: .boost, boost: makeBoost([makeRule(60, 100)])), fans: TestFans.inputs(actual: 1350))
         _ = h.step(to: 0, temp: 92)                                    // at max
-        // Still emergency but the demand disappeared (rule off): falls via the ramp, never snaps.
+        // Still emergency but the demand disappeared (rule off): an emergency means full speed.
         h.policy.boost.rules = [makeRule(99, 100)]
-        let out = h.step(to: 1, temp: 92)
+        let held = h.step(to: 1, temp: 92)
+        XCTAssertEqual(held.directive(forFan: 0)?.command, .rpm(5349))
+        XCTAssertEqual(held.driver(forFan: 0), .emergency(tempC: 92))
+        // Below the exit line (95 - 8 = 87): the emergency ends and the fan falls via the ramp, never snaps.
+        let out = h.step(to: 2, temp: 86)
+        XCTAssertFalse(out.emergency)
         XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(5349))
         XCTAssertTrue(out.directive(forFan: 0)!.isRamping)
 
@@ -342,12 +347,19 @@ final class FanControllerTests: XCTestCase {
         var p = policy(mode: .manual, linkFans: false)
         p.perFan[0].manualRPM = 3000
         var h = Harness(policy: p)
-        _ = h.step(to: 0, temp: 50)
+        h.settled(temp: 50)
         h.policy.setMode(.auto, fanCount: 2)
-        let auto = h.step(to: 1, temp: 50).directive(forFan: 0)!
-        XCTAssertEqual(auto.command, .auto)
-        XCTAssertTrue(auto.changed && auto.shouldSend)
-        XCTAssertFalse(h.step(to: 2, temp: 50).directive(forFan: 0)!.shouldSend)
+        // Eased down to the minimum first (`handBackSeconds`), then released, and `auto` goes out once.
+        var t = 0.0
+        var auto: FanDirective?
+        while auto == nil, t < 20 {
+            t += 1
+            let d = h.step(to: t, temp: 50).directive(forFan: 0)!
+            if d.command == .auto { auto = d }
+        }
+        XCTAssertEqual(t, FanController.handBackSeconds, accuracy: 2)
+        XCTAssertTrue(auto?.changed == true && auto?.shouldSend == true)
+        XCTAssertFalse(h.step(to: t + 1, temp: 50).directive(forFan: 0)!.shouldSend)
     }
 
     func testMaxToAutoToMaxResendsEachTime() {

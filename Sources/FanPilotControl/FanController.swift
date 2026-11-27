@@ -20,11 +20,37 @@ public struct FanDirective: Equatable, Sendable, Identifiable {
     public var id: Int { fanIndex }
 }
 
+/// What decides a demand-driven (Boost, Curve, Target) fan's speed this tick: the term that won
+/// when the demands were combined. For the UI ("Curve on CPU at 84 C", "Battery 38 C", ...).
+public enum DemandDriver: Equatable, Sendable {
+    /// The curve, with its input and the smoothed temperature it read.
+    case curve(source: SensorSelector, tempC: Double?)
+    /// Target mode's controller, with the (smoothed) hot-set temperature it regulates.
+    case target(tempC: Double?)
+    /// The winning Auto Boost rule.
+    case boost(ruleID: UUID)
+    /// Battery-aware cooling, with the battery temperature.
+    case battery(tempC: Double)
+    /// Power feedforward, with the SoC power it reacted to.
+    case feedforward(watts: Double)
+    /// The winning term asked for more than `Policy.maxAutoPercent`; the ceiling decides.
+    case ceiling(percent: Double)
+    /// The hot set is near the failsafe temperature: full speed.
+    case emergency(tempC: Double)
+    /// The mode's own input is gone (its sensor, or every temperature): the fan goes back to the
+    /// system whatever battery or feedforward would ask.
+    case lost
+    /// Nothing asks for the fan: it eases to its minimum and is released (or stays released).
+    case idle
+}
+
 /// Everything one `FanController.update` produces.
 public struct ControllerOutput: Equatable, Sendable {
     /// One entry per input fan, ordered by fan index.
     public var directives: [FanDirective]
-    /// The hot set is within `emergencyMarginC` of the failsafe temperature: ramps are bypassed.
+    /// The hot set came within `emergencyMarginC` of the failsafe temperature and has not yet
+    /// dropped below `failsafe - emergencyExitMarginC`: Boost, Curve and Target fans run at full
+    /// speed, reached without a ramp.
     public var emergency: Bool
     /// No temperature has been readable for `blindTimeoutSeconds`: Boost and Curve fans were
     /// released to auto.
@@ -37,9 +63,27 @@ public struct ControllerOutput: Equatable, Sendable {
     public var batteryPercent: Double?
     /// Percent the power feedforward currently demands, if any.
     public var feedforwardPercent: Double?
+    /// What decides each Boost, Curve or Target fan's speed, by fan index. Other modes have no entry.
+    public var drivers: [Int: DemandDriver]
+
+    public init(directives: [FanDirective], emergency: Bool, sensorsLost: Bool, activeBoostRuleIDs: [UUID],
+                curvePercent: Double? = nil, batteryPercent: Double? = nil, feedforwardPercent: Double? = nil,
+                drivers: [Int: DemandDriver] = [:]) {
+        self.directives = directives
+        self.emergency = emergency
+        self.sensorsLost = sensorsLost
+        self.activeBoostRuleIDs = activeBoostRuleIDs
+        self.curvePercent = curvePercent
+        self.batteryPercent = batteryPercent
+        self.feedforwardPercent = feedforwardPercent
+        self.drivers = drivers
+    }
+
     public func directive(forFan index: Int) -> FanDirective? {
         directives.first { $0.fanIndex == index }
     }
+
+    public func driver(forFan index: Int) -> DemandDriver? { drivers[index] }
 
     /// The directives the caller must act on now.
     public var commandsToSend: [FanDirective] { directives.filter(\.shouldSend) }
@@ -50,7 +94,8 @@ public struct ControllerOutput: Equatable, Sendable {
 /// it gets back what each fan should do. Nothing here touches the helper or the clock.
 ///
 /// Modes per fan:
-/// - auto: `.auto`.
+/// - auto: `.auto`. A fan we were holding is first eased down to its minimum over
+///   `handBackSeconds`, then released (at once in an emergency or with the sensors lost).
 /// - manual: the stored RPM or percent (percent 0 = the fan minimum), reached through the same
 ///   ramp as the demand modes (never released to auto by itself). With `linkFans`, fans in
 ///   manual mode follow the lowest-index manual fan by normalized position, so a stale or
@@ -66,16 +111,29 @@ public struct ControllerOutput: Equatable, Sendable {
 ///
 /// Boost, Curve and Target fans additionally follow the maximum of the mode's demand, the battery
 /// demand (`BatteryDemand`) and the power feedforward demand (`FeedforwardEngine`); with all of
-/// them nil the fan is eased to its minimum and released as usual.
+/// them nil the fan is eased to its minimum and released as usual. A released fan is taken over only
+/// once that demand has lasted `BoostSettings.engageDelaySeconds`.
 ///
-/// Emergency: when the hot set is within `emergencyMarginC` of the failsafe temperature, ramp-ups
-/// in Boost/Curve are bypassed. Auto, Manual and Max are not overridden here; the root helper's own
-/// failsafe (SPEC 4.5 #6) is the last line of defense.
+/// Wanting nothing is not the same as seeing nothing: when the mode's own input is gone (the curve's
+/// sensor went stale, Target has no hot-set temperature, every rule of a Boost fan lost its sensor),
+/// battery and feedforward demand are ignored and the fan takes the no-demand path back to the
+/// system. Otherwise a warm battery alone would hold the fans at a fixed speed forever while the
+/// sensor the user chose is unreadable.
+///
+/// Emergency: when the hot set reaches the failsafe temperature minus `emergencyMarginC`, every
+/// Boost, Curve and Target fan is driven to full speed without a ramp (and without the engage delay)
+/// until the hot set drops below the failsafe temperature minus `emergencyExitMarginC`. Manual and
+/// Max are not overridden here; the root helper's own failsafe (SPEC 4.5 #6) is the last line of
+/// defense. When the helper's failsafe clears it keeps the fans at maximum until the app sends a
+/// fresh target, so the speed comes down through this controller's ramp, not in one step.
 public struct FanController: Sendable {
     public struct Configuration: Equatable, Sendable {
         /// The helper's failsafe temperature; the emergency threshold is this minus the margin.
         public var failsafeTempC: Double
         public var emergencyMarginC: Double
+        /// The emergency ends only below `failsafeTempC - emergencyExitMarginC`. Without the gap a
+        /// hot set hovering at the threshold would toggle full speed on and off every sample.
+        public var emergencyExitMarginC: Double
         /// A speed command is repeated at least this often (SPEC 5.1: 5 s).
         public var refreshIntervalSeconds: TimeInterval
         /// With no readable temperature for this long, Boost/Curve fans go back to auto (the
@@ -86,18 +144,26 @@ public struct FanController: Sendable {
 
         public init(failsafeTempC: Double = Constants.defaultFailsafeTempC,
                     emergencyMarginC: Double = 5,
+                    emergencyExitMarginC: Double = 8,
                     refreshIntervalSeconds: TimeInterval = Constants.heartbeatIntervalSeconds,
                     blindTimeoutSeconds: TimeInterval = 10,
                     minChangeRPM: Double = 1) {
             self.failsafeTempC = failsafeTempC
             self.emergencyMarginC = emergencyMarginC
+            self.emergencyExitMarginC = Swift.max(emergencyExitMarginC, emergencyMarginC)
             self.refreshIntervalSeconds = refreshIntervalSeconds
             self.blindTimeoutSeconds = blindTimeoutSeconds
             self.minChangeRPM = minChangeRPM
         }
 
         public var emergencyThresholdC: Double { failsafeTempC - emergencyMarginC }
+        public var emergencyExitC: Double { failsafeTempC - emergencyExitMarginC }
     }
+
+    /// A fan we hold whose mode becomes Auto is eased down to its minimum over this long before it
+    /// is released. Released at speed, macOS first drops it to the minimum for about 3 s (measured
+    /// 7400 -> 2604 RPM) and then picks its own speed: a lurch either way.
+    public static let handBackSeconds: Double = 8
 
     private struct FanState: Sendable {
         var mode: ControlMode?
@@ -114,6 +180,7 @@ public struct FanController: Sendable {
     private var feedforward = FeedforwardEngine()
     private var fanStates: [Int: FanState] = [:]
     private var blindSince: TimeInterval?
+    private var emergencyActive = false
 
     public init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
@@ -128,6 +195,7 @@ public struct FanController: Sendable {
         feedforward.reset()
         fanStates.removeAll()
         blindSince = nil
+        emergencyActive = false
     }
 
     /// The last command may not have reached the helper (send failed, reconnect, helper reports
@@ -145,11 +213,14 @@ public struct FanController: Sendable {
                                 powerSource: PowerSource, powerW: Double? = nil,
                                 now: TimeInterval) -> ControllerOutput {
         let parameters = DemandFollower.Parameters(policy.boost.normalized())
+        // Manual and Max are explicit user choices: they take the fan at once.
+        var explicitParameters = parameters
+        explicitParameters.engageDelaySeconds = 0
         let inputs = Dictionary(fanInputs.map { ($0.index, $0) }, uniquingKeysWith: { _, last in last })
         let order = inputs.keys.sorted()
         fanStates = fanStates.filter { inputs[$0.key] != nil }
 
-        let emergency = temps.emergencyTemperature.map { $0 >= configuration.emergencyThresholdC } ?? false
+        let emergency = updateEmergency(temps.emergencyTemperature)
         let autoCap = policy.maxAutoPercent.isFinite ? min(max(policy.maxAutoPercent, 40), 100) : 100
 
         if temps.hasData {
@@ -170,10 +241,10 @@ public struct FanController: Sendable {
             modes[index] = mode
             var state = fanStates[index] ?? FanState()
             if state.mode != mode {
-                // Any switch between controlled modes keeps the follower so the fan keeps its
-                // speed and ramps on; from or to Auto it starts fresh from where the fan is.
-                let staysControlled = Self.isControlled(state.mode) && Self.isControlled(mode)
-                if !staysControlled { state.follower.reset() }
+                // Every switch keeps a follower that holds the fan, so the fan keeps its speed and
+                // ramps on: between controlled modes, into Auto (the hand-back ramp) and out of a
+                // hand-back that has not finished. A released follower starts afresh.
+                if !state.follower.isFollowing { state.follower.reset() }
                 state.mode = mode
             }
             fanStates[index] = state
@@ -197,8 +268,10 @@ public struct FanController: Sendable {
         } else {
             curveOutput = curve.evaluate(settings: policy.curve, temps: temps)
         }
-        // Curve 0% = "nothing wanted": the fan eases to its minimum and is released.
+        // Curve 0% = "nothing wanted": the fan eases to its minimum and is released. No output at
+        // all = the curve's sensor is gone (or was never seen): its input is lost.
         let curveDemand: Double? = (curveOutput.percent ?? 0) > 0 ? curveOutput.percent : nil
+        let curveLost = curveOutput.percent == nil
 
         var targetPercent: Double?
         if targetFans.isEmpty || sensorsLost {
@@ -210,6 +283,7 @@ public struct FanController: Sendable {
                                             maxPercent: emergency ? 100 : autoCap)
         }
         let targetDemand: Double? = (targetPercent ?? 0) > 0 ? targetPercent : nil
+        let targetLost = targetPercent == nil
 
         // Supplementary demands, only while some fan is demand-driven.
         let anyDemandDriven = !(boostFans.isEmpty && curveFans.isEmpty && targetFans.isEmpty)
@@ -227,6 +301,7 @@ public struct FanController: Sendable {
 
         // Pass 2: commands.
         var directives: [FanDirective] = []
+        var drivers: [Int: DemandDriver] = [:]
         for index in order {
             guard let fan = inputs[index] else { continue }
             guard let mode = modes[index], var state = fanStates[index] else {
@@ -241,10 +316,16 @@ public struct FanController: Sendable {
             var goal: Double?
             switch mode {
             case .auto:
-                // Released immediately. Measured: macOS then drops the fan target to the minimum for
-                // about 3 s before choosing its own speed (7400 -> 2604 RPM, back to ~4950 RPM).
-                // Not smoothed here; the other mode switches never go through auto for this reason.
-                command = .auto
+                // A fan we hold is eased down to its minimum first, then released (see
+                // `handBackSeconds`). In an emergency, or blind, the system's own control is the
+                // better place for it right away.
+                if state.follower.isFollowing, !emergency, !sensorsLost {
+                    command = state.follower.handBack(limits: fan.limits, seconds: Self.handBackSeconds, now: now)
+                    goal = state.follower.goalRPM
+                } else {
+                    state.follower.reset()
+                    command = .auto
+                }
             case .manual:
                 // Explicit user choices: never capped, never released, but they ramp like the
                 // other modes so a switch (Target 7800 -> Manual 4900) does not jump the fan.
@@ -252,28 +333,69 @@ public struct FanController: Sendable {
                 command = state.follower.update(
                     demandPercent: RPMMath.percent(forRPM: wanted, limits: fan.limits), limits: fan.limits,
                     startRPM: Self.takeoverStartRPM(state: state, fan: fan),
-                    parameters: parameters, now: now, snapUp: emergency)
+                    parameters: explicitParameters, now: now, snapUp: emergency)
                 goal = state.follower.goalRPM
             case .max:
                 command = state.follower.update(
                     demandPercent: 100, limits: fan.limits,
                     startRPM: Self.takeoverStartRPM(state: state, fan: fan),
-                    parameters: parameters, now: now, snapUp: emergency)
+                    parameters: explicitParameters, now: now, snapUp: emergency)
                 goal = state.follower.goalRPM
             case .boost, .curve, .target:
                 if sensorsLost {
                     state.follower.reset()
                     command = .auto
+                    drivers[index] = .lost
                 } else {
-                    var demand: Double?
+                    // The mode's own term, and whether its input is gone.
+                    var term: (percent: Double, driver: DemandDriver)?
+                    let lost: Bool
                     switch mode {
-                    case .boost: demand = boostEvaluation.goals[index]?.percent
-                    case .curve: demand = curveDemand
-                    default: demand = targetDemand
+                    case .boost:
+                        lost = boostEvaluation.lostFans.contains(index)
+                        if let g = boostEvaluation.goals[index] { term = (g.percent, .boost(ruleID: g.ruleID)) }
+                    case .curve:
+                        lost = curveLost
+                        if let p = curveDemand {
+                            term = (p, .curve(source: policy.curve.source, tempC: curveOutput.smoothedTempC))
+                        }
+                    default:
+                        lost = targetLost
+                        if let p = targetDemand { term = (p, .target(tempC: target.smoothedTempC)) }
                     }
-                    demand = [demand, batteryPercent, feedforwardPercent].compactMap { $0 }.max()
-                    // Ceiling for automatic speed; an emergency may use everything.
-                    if !emergency { demand = demand.map { Swift.min($0, autoCap) } }
+
+                    var demand: Double?
+                    let driver: DemandDriver
+                    if emergency {
+                        // Full speed for every demand-driven fan, whatever its mode says.
+                        demand = 100
+                        driver = .emergency(tempC: temps.emergencyTemperature ?? configuration.emergencyThresholdC)
+                    } else if lost {
+                        demand = nil
+                        driver = .lost
+                    } else {
+                        // The highest term wins; on a tie the mode's own term, then battery.
+                        var best = term
+                        if let b = batteryPercent, let c = temps.battery, b > (best?.percent ?? -1) {
+                            best = (b, .battery(tempC: c))
+                        }
+                        if let f = feedforwardPercent, f > (best?.percent ?? -1) {
+                            best = (f, .feedforward(watts: powerW ?? 0))
+                        }
+                        if let best {
+                            // Ceiling for automatic speed.
+                            if best.percent > autoCap {
+                                demand = autoCap
+                                driver = .ceiling(percent: autoCap)
+                            } else {
+                                demand = best.percent
+                                driver = best.driver
+                            }
+                        } else {
+                            driver = .idle
+                        }
+                    }
+                    drivers[index] = driver
                     command = state.follower.update(
                         demandPercent: demand, limits: fan.limits,
                         startRPM: Self.takeoverStartRPM(state: state, fan: fan),
@@ -292,7 +414,23 @@ public struct FanController: Sendable {
         return ControllerOutput(directives: directives, emergency: emergency, sensorsLost: sensorsLost,
                                 activeBoostRuleIDs: boostEvaluation.activeRuleIDs,
                                 curvePercent: curveFans.isEmpty ? nil : curveOutput.percent,
-                                batteryPercent: batteryPercent, feedforwardPercent: feedforwardPercent)
+                                batteryPercent: batteryPercent, feedforwardPercent: feedforwardPercent,
+                                drivers: drivers)
+    }
+
+    /// Emergency with hysteresis: on at `emergencyThresholdC`, off only below `emergencyExitC`.
+    /// No temperature at all ends it (the blind path takes over).
+    private mutating func updateEmergency(_ temp: Double?) -> Bool {
+        guard let temp else {
+            emergencyActive = false
+            return false
+        }
+        if emergencyActive {
+            if temp < configuration.emergencyExitC { emergencyActive = false }
+        } else if temp >= configuration.emergencyThresholdC {
+            emergencyActive = true
+        }
+        return emergencyActive
     }
 
     // MARK: Helpers
@@ -319,12 +457,6 @@ public struct FanController: Sendable {
             state.forceResend = false
         }
         return (changed, shouldSend)
-    }
-
-    /// Modes whose speed comes from a `DemandFollower` (everything but Auto).
-    private static func isControlled(_ mode: ControlMode?) -> Bool {
-        guard let mode else { return false }
-        return mode != .auto
     }
 
     /// Where a ramp begins when a fan is taken over: the speed we last commanded if we already

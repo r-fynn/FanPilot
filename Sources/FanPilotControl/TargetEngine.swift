@@ -2,7 +2,10 @@ import Foundation
 import FanPilotKit
 
 /// Target mode: a PI controller that finds the least fan speed holding the hot set (hottest CPU,
-/// GPU or SoC die sensor) at the target temperature.
+/// GPU or SoC die sensor, `TemperatureInputs.emergencyTemperature`) at the target temperature.
+/// That value is judged like the helper's failsafe judges it: raw hotspot keys count
+/// `HotSetRules.rawHotspotOffsetC` lower, so Target regulates the real (filtered) die temperature
+/// rather than chasing hotspot spikes 6-22 C above it; hence `Policy.targetTempRange` 70...100.
 ///
 /// The proportional part reacts at once to a temperature above the target; the integral part
 /// slowly settles on the speed the current load needs, then holds it. Below the target both parts
@@ -26,18 +29,30 @@ public struct TargetEngine: Equatable, Sendable {
     public private(set) var smoothedTempC: Double?
     private var lastSampleAt: TimeInterval?
 
+    /// The hot set missing this long while other sensors still report resets the engine (no
+    /// output): its input is lost, and `FanController` hands the fans back instead of holding a
+    /// stale speed. Mirrors `CurveEngine.staleAfterSeconds`.
+    public static let staleAfterSeconds: TimeInterval = 10
+
     public init() {}
 
     public mutating func reset() {
         self = TargetEngine()
     }
 
-    /// Percent to demand (0...100), or nil until a temperature has been seen. With no readable
-    /// temperature the last output is held (changing the gains never resets the integrator); `FanController` releases the fans after its blind timeout.
+    /// Percent to demand (0...100), or nil until a temperature has been seen and again once the
+    /// hot set has been unreadable for `staleAfterSeconds` while other sensors report. With every
+    /// sensor dark the last output is held (changing the gains never resets the integrator);
+    /// `FanController` releases the fans after its blind timeout.
     public mutating func evaluate(targetC: Double, settings rawSettings: TargetSettings = TargetSettings(),
                           temps: TemperatureInputs, maxPercent: Double = 100) -> Double? {
         let ceiling = maxPercent.isNaN ? 100 : Swift.min(Swift.max(maxPercent, 0), 100)
         let settings = rawSettings.normalized()
+        if temps.emergencyTemperature == nil, temps.hasData, let seen = lastSampleAt,
+           temps.sampledAt - seen >= Self.staleAfterSeconds {
+            reset()
+            return nil
+        }
         guard let temp = temps.emergencyTemperature, lastSampleAt != temps.sampledAt else { return percent }
         let dt = lastSampleAt.map { Swift.min(Swift.max(temps.sampledAt - $0, 0), Self.maxStepSeconds) } ?? 0
         lastSampleAt = temps.sampledAt

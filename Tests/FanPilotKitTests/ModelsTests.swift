@@ -154,9 +154,44 @@ final class ModelsTests: XCTestCase {
         let s = BoostSettings()
         XCTAssertEqual(s.hysteresisC, 3)
         XCTAssertEqual(s.minHoldSeconds, 15)
+        XCTAssertEqual(s.rampUpSeconds, 12)
+        XCTAssertEqual(s.rampDownSeconds, 60)
+        XCTAssertEqual(s.releaseDelaySeconds, 90)
+        XCTAssertEqual(s.engageDelaySeconds, 20)
+    }
+
+    func testCalmerDefaultsApplyOnlyWhereNothingIsSaved() throws {
+        // A blob from before the change: the saved timings stay, the missing engage delay defaults.
+        let old = #"{"rampUpSeconds":6,"rampDownSeconds":20,"releaseDelaySeconds":10}"#
+        let s = try JSONDecoder().decode(BoostSettings.self, from: Data(old.utf8))
         XCTAssertEqual(s.rampUpSeconds, 6)
         XCTAssertEqual(s.rampDownSeconds, 20)
         XCTAssertEqual(s.releaseDelaySeconds, 10)
+        XCTAssertEqual(s.engageDelaySeconds, 20)
+        let empty = try JSONDecoder().decode(BoostSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(empty, BoostSettings())
+
+        let ff = try JSONDecoder().decode(FeedforwardSettings.self, from: Data(#"{"deadbandW":3,"maxPercent":60}"#.utf8))
+        XCTAssertEqual(ff.deadbandW, 3)
+        XCTAssertEqual(ff.maxPercent, 60)
+        XCTAssertEqual(try JSONDecoder().decode(FeedforwardSettings.self, from: Data("{}".utf8)), FeedforwardSettings())
+
+        XCTAssertEqual(BoostSettings(engageDelaySeconds: 500).normalized().engageDelaySeconds, 120)
+        XCTAssertEqual(BoostSettings(engageDelaySeconds: -3).normalized().engageDelaySeconds, 0)
+        XCTAssertEqual(BoostSettings(engageDelaySeconds: .nan).normalized().engageDelaySeconds, 20)
+        let bad = try JSONDecoder().decode(BoostSettings.self, from: Data(#"{"engageDelaySeconds":"soon"}"#.utf8))
+        XCTAssertEqual(bad.engageDelaySeconds, 20)
+    }
+
+    func testTargetTemperatureRangeAndDefault() throws {
+        XCTAssertEqual(Policy().targetTempC, 92)
+        XCTAssertEqual(Policy.targetTempRange, 70...100)
+        // A stored 80 C (the old default) is valid and kept.
+        let stored = try JSONDecoder().decode(Policy.self, from: Data(#"{"targetTempC":80}"#.utf8))
+        XCTAssertEqual(stored.normalized().targetTempC, 80)
+        XCTAssertEqual(Policy(targetTempC: 55).normalized().targetTempC, 70)
+        XCTAssertEqual(Policy(targetTempC: 120).normalized().targetTempC, 100)
+        XCTAssertEqual(try JSONDecoder().decode(Policy.self, from: Data("{}".utf8)).targetTempC, 92)
     }
 
     func testCorruptBoostRuleIsSkippedNotFatal() throws {
@@ -327,8 +362,8 @@ final class ModelsTests: XCTestCase {
 
     func testNewSettingsDefaults() {
         XCTAssertEqual(BatterySettings(), BatterySettings(enabled: true, startC: 35, fullC: 42, maxPercent: 60))
-        XCTAssertEqual(FeedforwardSettings(), FeedforwardSettings(enabled: true, deadbandW: 3, percentPerWatt: 3,
-                                                                  maxPercent: 60, fastTauS: 2, slowTauS: 30))
+        XCTAssertEqual(FeedforwardSettings(), FeedforwardSettings(enabled: true, deadbandW: 8, percentPerWatt: 3,
+                                                                  maxPercent: 30, fastTauS: 2, slowTauS: 30))
         XCTAssertEqual(TargetSettings(), TargetSettings(proportionalGain: 8, integralGain: 0.3, emaAlpha: 0.3))
         let p = Policy()
         XCTAssertEqual(p.battery, BatterySettings())
