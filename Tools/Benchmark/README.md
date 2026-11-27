@@ -62,3 +62,11 @@ The benchmark follows the machine-wide limits in `~/.config/llm-stack/thermal.js
 a config starts only once the hot set is at or below `min(--start-temp, target)`, and a config is
 aborted and marked INVALID ("thermal ceiling") when the hot set stays at or above `ceiling` for 120 s.
 The file is re-read on every sample, so edits apply to a running benchmark.
+
+## What the verdict optimises for
+The main goal is keeping the laptop cool under sustained LLM work, not speed. Both `summary.md` and
+`calibration.md` lead with **the lowest fan level that holds the hot set at or below the shared target
+(thermal.json, 90 C) and the battery at or below 35 C at this load**. If no level manages it, fans
+alone cannot hold the load and the jobs' back-off (thermal.json) has to. Tokens/s is secondary
+information. For building the fan curve, `--calibrate` is the primary run (steady temperatures per fan
+level); the throughput run is optional.

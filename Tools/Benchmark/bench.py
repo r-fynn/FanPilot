@@ -459,6 +459,19 @@ def fmt(v, nd=1):
     return "-" if v is None else f"{v:.{nd}f}"
 
 
+BATTERY_LIMIT_C = 35.0  # battery longevity target (docs/thermal-envelope.md)
+
+
+def thermal_verdict(rows, temp_key, batt_key, level_key):
+    """Main goal: the lowest fixed fan level that keeps the chip (hot set) at or below the shared target
+    and the battery at or below BATTERY_LIMIT_C. rows: dicts with a numeric level. None if none does."""
+    target = thermal_limits()[0]
+    ok = sorted(int(r[level_key]) for r in rows
+                if _num(r.get(temp_key)) and r[temp_key] <= target
+                and (not _num(r.get(batt_key)) or r[batt_key] <= BATTERY_LIMIT_C))
+    return {"target_c": target, "battery_limit_c": BATTERY_LIMIT_C, "lowest_safe_level": ok[0] if ok else None}
+
+
 def compute_verdict(results):
     """Lowest fixed fan level whose equilibrium gen t/s is within 2 % / 5 % of the best valid config."""
     valid = {c: s for c, s in results.items() if s.get("valid", True) and s.get("eq_gen_tps")}
@@ -482,6 +495,9 @@ def write_summary(outdir, results, args):
     for s in results.values():
         s["eq_gen_vs_auto_pct"] = (100.0 * s["eq_gen_tps"] / base) if base and s.get("eq_gen_tps") else None
     verdict = compute_verdict(results)
+    verdict["thermal"] = thermal_verdict(
+        [dict(s, level=c) for c, s in results.items() if c != "auto" and s.get("valid", True)],
+        "hotset_mean", "battery_max", "level")
     meta = {"model": args.model, "url": args.url, "duration": args.duration, "n_predict": args.n_predict,
             "cold_window": args.cold_window, "eq_window": args.eq_window}
     (outdir / "summary.json").write_text(json.dumps({"meta": meta, "configs": results, "verdict": verdict}, indent=2))
@@ -511,7 +527,12 @@ def write_summary(outdir, results, args):
     bad = [(c, s.get("invalid_reason")) for c, s in results.items() if not s.get("valid", True)]
     if bad:
         lines += ["", "Invalid configs (excluded from the verdict):"] + [f"- {c}: {r}" for c, r in bad]
-    lines += ["", "## Verdict", ""]
+    th = verdict["thermal"]
+    lines += ["", "## Verdict", "",
+              f"- Main goal (keep it cool): lowest fan level holding the hot set <= {th['target_c']:.0f} C and the "
+              f"battery <= {th['battery_limit_c']:.0f} C at this load: "
+              + (f"**{th['lowest_safe_level']} %**." if th["lowest_safe_level"] is not None
+                 else "**none**: even the highest level tested runs hotter; jobs must back off (thermal.json).")]
     if verdict["best_config"] is None:
         lines.append("No valid config with throughput data.")
     else:
@@ -599,7 +620,7 @@ def run_all(args):
 # ---------------------------------------------------------------- calibration
 
 CAL_FIELDS = ["level", "valid", "note", "settle_s", "soc_w", "temp_max_c", "cpu_c", "gpu_c", "hotset_c",
-              "fan_rpm", "fan_pct"]
+              "battery_c", "fan_rpm", "fan_pct"]
 
 
 def filtered_max(row):
@@ -623,13 +644,15 @@ def calibrate_row(level, rows, now, window, settle, valid, note):
             "soc_w": mean([r.get("soc") for r in w]), "temp_max_c": mean([filtered_max(r) for r in w]),
             "cpu_c": mean([r.get("highestCPU") for r in w]), "gpu_c": mean([r.get("gpu_max") for r in w]),
             "hotset_c": mean([r.get("hotset") for r in w]), "fan_rpm": mean([r.get("fan_rpm_mean") for r in w]),
+            "battery_c": mean([r.get("battery_max") for r in w]),
             "fan_pct": mean([r.get("fan_pct_mean") for r in w])}
 
 
 def write_calibration(outdir, table, args):
     write_csv(outdir / "calibration.csv", CAL_FIELDS, table)
     cols = [("fan %", "level", 0), ("steady SoC W", "soc_w", 1), ("temp max C", "temp_max_c", 1), ("CPU C", "cpu_c", 1),
-            ("GPU C", "gpu_c", 1), ("hot set C", "hotset_c", 1), ("fan RPM", "fan_rpm", 0), ("settle s", "settle_s", 0)]
+            ("GPU C", "gpu_c", 1), ("hot set C", "hotset_c", 1), ("battery C", "battery_c", 1),
+            ("fan RPM", "fan_rpm", 0), ("settle s", "settle_s", 0)]
     lines = ["# FanPilot fan calibration", "",
              f"Steady load ({args.model}), each level held until the filtered temperature max (highest CPU, GPU max) "
              f"changed by < {args.cal_tol:g} C over {args.cal_window:.0f}s, at most {args.cal_max:.0f}s. "
@@ -637,6 +660,10 @@ def write_calibration(outdir, table, args):
              "| " + " | ".join(c[0] for c in cols) + " | note |", "|" + "---|" * (len(cols) + 1)]
     for r in table:
         lines.append("| " + " | ".join(fmt(r.get(k), nd) for _, k, nd in cols) + f" | {r['note']} |")
+    th = thermal_verdict([r for r in table if r.get("valid")], "hotset_c", "battery_c", "level")
+    lines += ["", f"Lowest fan level holding the hot set <= {th['target_c']:.0f} C and the battery <= "
+              f"{th['battery_limit_c']:.0f} C at this load: "
+              + (f"**{th['lowest_safe_level']} %**" if th["lowest_safe_level"] is not None else "**none** (jobs must back off)")]
     (outdir / "calibration.md").write_text("\n".join(lines) + "\n")
 
 
@@ -904,6 +931,10 @@ def self_test():
         hs.check_heat(ceiling + 1, now=1060); hs.check_heat(ceiling + 2, now=1170)
         assert hs.problem is None, hs.problem   # dipped below at 1050: the clock restarted at 1060
         hs.check_heat(ceiling + 2, now=1180)
+        tv = thermal_verdict([{"level": 45, "hot": 97, "bat": 33}, {"level": 65, "hot": 89, "bat": 36},
+                              {"level": 85, "hot": 86, "bat": 34}], "hot", "bat", "level")
+        assert tv["lowest_safe_level"] == 85, tv      # 65 is cool enough but the battery is over 35 C
+        assert thermal_verdict([{"level": 100, "hot": 99, "bat": 30}], "hot", "bat", "level")["lowest_safe_level"] is None
         assert hs.problem and "thermal ceiling" in hs.problem, hs.problem
 
         # verdict computation
