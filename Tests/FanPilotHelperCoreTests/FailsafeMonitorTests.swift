@@ -356,6 +356,65 @@ final class HotSetReaderTests: XCTestCase {
         XCTAssertEqual(reader.read().maxTempC ?? 0, 131, accuracy: 0.001)
     }
 
+    /// M4 Pro: filtered keys carry float noise, raw hotspot keys sit on a 1/64 C grid and run ~20 C hotter.
+    private func m4ProLikeSMC(hotspot: Float) -> InMemorySMC {
+        let smc = InMemorySMC()
+        smc.setFloat("Tp01", 84.13627, attributes: 0x85)    // filtered core (catalog)
+        smc.setFloat("TVD0", 87.70176, attributes: 0x85)    // filtered rail
+        smc.setFloat("TCMz", hotspot, attributes: 0x85)     // raw: max of the Tpx hotspots
+        smc.setFloat("Tpx1", 40, attributes: 0x85)          // parked: exactly 40.0
+        return smc
+    }
+
+    func testRawHotspotsCountTwentyDegreesLower() {
+        let reader = SMCHotSetReader(smc: m4ProLikeSMC(hotspot: 106.828125), includeHID: false)
+        reader.refresh()
+        let reading = reader.read()
+        XCTAssertEqual(reading.maxTempC ?? 0, 87.70176, accuracy: 0.001, "TCMz 106.8 raw is 86.8 effective; TVD0 wins")
+        XCTAssertEqual(reading.hottest, "TVD0")
+    }
+
+    func testRawHotspotStillTripsWhenGenuinelyHot() {
+        let smc = m4ProLikeSMC(hotspot: 90)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        reader.refresh()
+        smc.setFloat("TCMz", 116.5, attributes: 0x85)
+        let reading = reader.read()
+        XCTAssertEqual(reading.maxTempC ?? 0, 96.5, accuracy: 0.001)
+        XCTAssertEqual(reading.hottest, "TCMz (raw 116.5 C)")
+    }
+
+    func testRawnessIsJudgedPerReading() {
+        // TCMz is off the grid at discovery (a filtered key led), then a raw hotspot takes over.
+        let smc = m4ProLikeSMC(hotspot: 87.18484)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        reader.refresh()
+        smc.setFloat("TCMz", 106.828125, attributes: 0x85)
+        XCTAssertEqual(reader.read().maxTempC ?? 0, 87.70176, accuracy: 0.001, "raw now: shifted to 86.8")
+        smc.setFloat("TCMz", 99.13627, attributes: 0x85)    // filtered value: full weight
+        XCTAssertEqual(reader.read().maxTempC ?? 0, 99.13627, accuracy: 0.001)
+    }
+
+    func testParkedSentinelIsNeverShifted() {
+        XCTAssertTrue(SMCHotSetReader.isOnRawGrid(40))
+        let smc = m4ProLikeSMC(hotspot: 90)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        reader.refresh()
+        smc.setFloat("Tp01", 40, attributes: 0x85)
+        smc.setFloat("TVD0", 30.1234, attributes: 0x85)
+        smc.setFloat("TCMz", 39.5, attributes: 0x85)          // raw: 19.5 effective
+        XCTAssertEqual(reader.read().maxTempC ?? 0, 40, accuracy: 0.001, "40.0 counts at full weight")
+    }
+
+    func testAllOnGridMacKeepsThePlainTrigger() {
+        // smcWithSensors() holds only whole numbers: no filtered reference, so no offset anywhere.
+        let smc = smcWithSensors()
+        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        reader.refresh()
+        smc.setFloat("TCMb", 96, attributes: 0x85)
+        XCTAssertEqual(reader.read().maxTempC ?? 0, 96, accuracy: 0.001)
+    }
+
     func testLargeKeyFamiliesAreSampledEvenly() {
         let keys: [FourCC] = (0..<40).map { FourCC("Tm\(String(format: "%02d", $0))")! }
         let picked = SMCHotSetReader.sampled(keys, limit: 12)
