@@ -100,12 +100,17 @@ fi
 
 # --- Locate the binaries.
 if [ -z "$DAEMON_SRC" ]; then
-    for candidate in "$REPO_DIR/.build/release/fanpilotd" \
+    # The newest candidate wins: scripts/build_app.sh builds into its own scratch path and bundles
+    # the helper into build/FanPilot.app, so a plain .build/release/fanpilotd can be stale (a reinstall
+    # once picked a binary several commits old because it came first in this list).
+    for candidate in "$REPO_DIR/build/FanPilot.app/Contents/Resources/helper/fanpilotd" \
+                     "$REPO_DIR/.build/release/fanpilotd" \
                      "/Applications/FanPilot.app/Contents/Resources/helper/fanpilotd" \
-                     "$REPO_DIR/build/FanPilot.app/Contents/Resources/helper/fanpilotd" \
                      "$REPO_DIR/FanPilot.app/Contents/Resources/helper/fanpilotd"; do
-        if [ -f "$candidate" ]; then DAEMON_SRC="$candidate"; break; fi
+        [ -f "$candidate" ] || continue
+        if [ -z "$DAEMON_SRC" ] || [ "$candidate" -nt "$DAEMON_SRC" ]; then DAEMON_SRC="$candidate"; fi
     done
+    [ -z "$DAEMON_SRC" ] || info "using $DAEMON_SRC (newest build found)"
 fi
 [ -n "$DAEMON_SRC" ] || die "no fanpilotd found. Build it first (swift build -c release) or pass --daemon PATH"
 [ -f "$DAEMON_SRC" ] && [ -x "$DAEMON_SRC" ] || die "$DAEMON_SRC is not an executable file"
