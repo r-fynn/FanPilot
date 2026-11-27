@@ -65,7 +65,8 @@ final class LiveReadOnlyTests: XCTestCase {
         let writer = FanWriter(smc: smc, topology: topology, sleep: { _ in })
         XCTAssertThrowsError(try writer.takeover(fan: fan.index, rpm: 3000)) { error in
             guard case FanWriterError.modeRejected(_, let detail)? = error as? FanWriterError else { return XCTFail("\(error)") }
-            XCTAssertTrue(detail.contains("read-only"), detail)
+            // macOS's idle stop (mode 3) is refused before any write too.
+            XCTAssertTrue(detail.contains("read-only") || detail.contains("mode 3"), detail)
         }
         XCTAssertEqual(FanKeyReader.mode(smc: smc, fan: fan), before, "the fan's mode did not change")
     }

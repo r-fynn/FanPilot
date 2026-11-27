@@ -123,6 +123,7 @@ public final class HardwareSelfTest {
         // Whatever happened above, nothing may be left in manual mode.
         writer.releaseAll(reason: "selftest cleanup")
         _ = writer.forceRelease(fan: info.index, reason: "selftest cleanup")
+        writer.resetFtstIfDue(now: 0, force: true)   // a one-shot tool cannot wait for the deferred reset
         if let mode = FanKeyReader.mode(smc: smc, fan: info), mode == 1 {
             record("cleanup", .fail, "the fan is STILL in mode \(mode). Run 'sudo fanpilotctl auto all' now")
             return Report(steps: steps, passed: false, verdict: "FAIL: the fan could not be returned to auto")

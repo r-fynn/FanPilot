@@ -109,7 +109,7 @@ public final class HelperEngine {
         } else {
             self.failsafe = FailsafeMonitor(triggerC: config.failsafeTempC)
         }
-        self.writer = FanWriter(smc: smc, topology: FanTopology(), retry: retry, sleep: sleep)
+        self.writer = FanWriter(smc: smc, topology: FanTopology(), retry: retry, sleep: sleep, clock: clock)
     }
 
     // MARK: - Lifecycle
@@ -137,6 +137,7 @@ public final class HelperEngine {
     public func shutdown(reason: String) {
         shuttingDown = true
         releaseEverything(reason: reason)
+        writer.resetFtstIfDue(now: clock(), force: true)
     }
 
     public var isShuttingDown: Bool { shuttingDown }
@@ -145,7 +146,9 @@ public final class HelperEngine {
     public func systemWillSleep() {
         HelperLog.info("system will sleep")
         releaseEverything(reason: "system sleep")
+        writer.resetFtstIfDue(now: clock(), force: true)
         failsafe.reset()
+        writer.emergency = false
     }
 
     /// `kIOMessageSystemHasPoweredOn`: undo anything the firmware left in manual mode right away
@@ -154,6 +157,7 @@ public final class HelperEngine {
     public func systemDidWake() {
         HelperLog.info("system did wake")
         failsafe.reset()
+        writer.emergency = false
         lastHotReading = nil
         lastHotSampleAt = nil
         let touched = writer.releaseStaleState(reason: "wake")
@@ -228,8 +232,10 @@ public final class HelperEngine {
     public var desiredTickInterval: TimeInterval? {
         if shuttingDown { return nil }
         // A pending hot sample is confirmed (or refuted) at the fast rate, even with no fan held.
+        // The writer's watchdog keeps the fast rate after any takeover attempt and while a release is
+        // pending or a fault is open, with or without clients (`FanWriter.needsFrequentChecks`).
         if !holds.isEmpty || failsafe.isHot || failsafe.isConfirming
-            || !writer.pendingReleases.isEmpty || rediscoveryDue != nil {
+            || writer.needsFrequentChecks(now: clock()) || rediscoveryDue != nil {
             return Self.activeTickSeconds
         }
         return connections.isEmpty ? nil : Self.idleTickSeconds
@@ -488,16 +494,23 @@ public final class HelperEngine {
         var fans: [FanStatus] = []
         for info in topology.fans {
             let hold = holds[info.index]
-            let remain = max(0, (hold?.leaseExpiry ?? now) - now)
+            let pending = writer.ownership(of: info.index)?.releasePending == true
+            // A pending fan has no lease and no client; "held, lease 0 s" would hide that it is stuck.
+            let remain = pending ? 0 : max(0, (hold?.leaseExpiry ?? now) - now)
             let owned = writer.isOwned(info.index)
+            var status: FanStatus
             do {
                 let reading = try FanKeyReader.reading(smc: smc, fan: info)
-                fans.append(FanStatus(reading: reading, owned: owned, leaseRemainS: remain))
+                status = FanStatus(reading: reading, owned: owned, leaseRemainS: remain)
             } catch {
                 recordError("status: fan \(info.index): \(error)")
-                fans.append(FanStatus(index: info.index, actualRPM: 0, targetRPM: 0, mode: 0,
-                                      minRPM: info.minRPM, maxRPM: info.maxRPM, owned: owned, leaseRemainS: remain))
+                status = FanStatus(index: info.index, actualRPM: 0, targetRPM: 0, mode: 0,
+                                   minRPM: info.minRPM, maxRPM: info.maxRPM, owned: owned, leaseRemainS: remain)
             }
+            status.releasePending = pending
+            status.fault = writer.fault(of: info.index)?.rawValue
+            status.fbad = writer.fbadFlag(fan: info.index)
+            fans.append(status)
         }
         var dict: Int?
         if topology.hasDICT, let flag = FanKeyReader.dictFlag(smc: smc) { dict = flag ? 1 : 0 }
@@ -515,7 +528,10 @@ public final class HelperEngine {
 
         // 1. Failsafe first: it overrides everything else.
         let sampleDue = lastHotSampleAt.map { now - $0 >= Self.idleTickSeconds - 0.5 } ?? true
-        let watching = !holds.isEmpty || failsafe.isHot || failsafe.isConfirming || (!connections.isEmpty && sampleDue)
+        // A fan whose release is pending sits in manual mode at our safety target: the failsafe must
+        // watch over it every second, client or not, so that it can be forced to maximum.
+        let stuck = !writer.pendingReleases.isEmpty
+        let watching = !holds.isEmpty || stuck || failsafe.isHot || failsafe.isConfirming || (!connections.isEmpty && sampleDue)
         if watching { sampleHotSet(now: now) }
         if failsafe.isHot { forceMissingFansToMaximum(now: now) }
 
@@ -549,8 +565,15 @@ public final class HelperEngine {
             }
         }
 
-        // 4. Releases that did not stick are retried until they do.
-        writer.retryPendingReleases()
+        // 4. Releases that did not stick are retried until they do, on a back-off.
+        writer.retryPendingReleases(now: now)
+
+        // 5. The watchdog: every fan with a mode key, owned or not (`FanWriter.sweep`).
+        let held = Set(holds.keys)
+        for (fan, fault) in writer.sweep(now: now, held: held).sorted(by: { $0.key < $1.key }) {
+            recordError("fan \(fan): watchdog: \(fault.rawValue)")
+        }
+        writer.resetFtstIfDue(now: now)
 
         // A hold without hardware ownership is a lie; drop it so heartbeats tell the truth.
         for fan in Array(holds.keys) where !writer.isOwned(fan) { holds[fan] = nil }
@@ -603,7 +626,9 @@ public final class HelperEngine {
         let reading = hotSet.read()
         lastHotReading = reading
         lastHotSampleAt = now
-        let transition = failsafe.update(now: now, hotMax: reading.maxTempC, controlling: !holds.isEmpty)
+        let transition = failsafe.update(now: now, hotMax: reading.maxTempC,
+                                         controlling: !holds.isEmpty || !writer.pendingReleases.isEmpty)
+        writer.emergency = failsafe.isHot
         guard let transition else { return }
 
         switch transition {
@@ -625,9 +650,17 @@ public final class HelperEngine {
     }
 
     /// Makes sure every controllable fan is held at its live maximum.
+    ///
+    /// A fan whose release is pending cannot be taken over (its mode key refuses writes), and trying
+    /// every tick only produced a release-retry storm. Measured on an M4 Pro: at 100 C the failsafe
+    /// forced fan 0 to maximum while fan 1 sat in manual mode at target 0 and 0 RPM. Such a fan gets
+    /// its maximum target written directly instead (`FanWriter.holdStuckFan` with `emergency` set);
+    /// its release keeps retrying on its own back-off.
     private func forceMissingFansToMaximum(now: TimeInterval) {
         guard !shuttingDown else { return }
-        for info in topology.controllableFans {
+        let stuck = Set(writer.pendingReleases)
+        for fan in stuck.sorted() { writer.holdStuckFan(fan) }
+        for info in topology.controllableFans where !stuck.contains(info.index) {
             if isHeldAtMaximum(info) { continue }
             do {
                 try writer.takeover(fan: info.index, rpm: info.maxRPM)
@@ -640,7 +673,9 @@ public final class HelperEngine {
                 // failsafe temperature is the one outcome this code must not allow. The OS fan curve
                 // is the better fallback; the next tick tries for maximum again.
                 holds[info.index] = nil
-                if writer.isOwned(info.index) {
+                if writer.ownership(of: info.index)?.releasePending == true {
+                    writer.holdStuckFan(info.index)   // already retrying; one more release would only block
+                } else if writer.isOwned(info.index) {
                     writer.release(fan: info.index, reason: "failsafe could not reach maximum: \(error)")
                 }
             }

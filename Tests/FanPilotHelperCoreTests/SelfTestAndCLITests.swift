@@ -32,6 +32,7 @@ final class HardwareSelfTestTests: XCTestCase {
                      settings: HardwareSelfTest.Settings = .init(),
                      onSleep: ((Int) -> Void)? = nil,
                      abortAfter: Int? = nil) -> HardwareSelfTest.Report {
+        smc.spinsToTarget = false   // these tests script F0Ac themselves
         var sleeps = 0
         let test = HardwareSelfTest(smc: smc, hotSet: hot, settings: settings,
                                     sleep: { _ in sleeps += 1; onSleep?(sleeps) },
@@ -322,7 +323,8 @@ final class CLISupportTests: XCTestCase {
         XCTAssertEqual(CLISupport.tempText(51.234), "51.2 C")
         XCTAssertEqual(CLISupport.modeText(0), "auto")
         XCTAssertEqual(CLISupport.modeText(1), "manual")
-        XCTAssertEqual(CLISupport.modeText(3), "mode 3")
+        XCTAssertEqual(CLISupport.modeText(3), "idle stop")
+        XCTAssertEqual(CLISupport.modeText(7), "mode 7")
     }
 
     func testDescribeSMCValue() {

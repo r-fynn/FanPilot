@@ -129,7 +129,37 @@ final class MockSMC: SMCClient, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         readCount += 1
         guard let v = values[key] else { throw SMCError.keyNotFound(key) }
+        if spinsToTarget, let spun = spinningActual(for: key, stored: v) { return spun }
         return v
+    }
+
+    /// Like the hardware, a fan in manual mode with a non-zero target turns at that target, so the
+    /// watchdog sees held fans spinning. Tests of a stopped fan set this to false (then `F<n>Ac`
+    /// reads whatever the test stored).
+    var spinsToTarget = true
+
+    /// Caller holds the lock.
+    private func spinningActual(for key: FourCC, stored: SMCValue) -> SMCValue? {
+        let name = key.string
+        guard name.count == 4, name.hasPrefix("F"), name.hasSuffix("Ac"),
+              let fan = Int(String(name.dropFirst().prefix(1))) else { return nil }
+        var manual = false
+        for mode in ["F\(fan)md", "F\(fan)Md"] {
+            if let k = FourCC(mode), values[k]?.bytes == [1] { manual = true }
+        }
+        if let bits = values["FS! "]?.bytes, let mask = SMCCodec.decodeUInt16(bits), mask & (1 << UInt16(fan)) != 0 {
+            manual = true
+        }
+        guard manual, let tgKey = FourCC("F\(fan)Tg"), let tg = values[tgKey], let rpm = tg.numericValue,
+              rpm.isFinite, rpm > 0 else { return nil }
+        let bytes: [UInt8]?
+        switch stored.info.type {
+        case .flt: bytes = SMCCodec.encodeFloat(Float(rpm))
+        case .fpe2: bytes = SMCCodec.encodeFPE2(rpm)
+        default: bytes = nil
+        }
+        guard let bytes else { return nil }
+        return SMCValue(key: key, info: stored.info, bytes: bytes)
     }
 
     func write(_ key: FourCC, bytes: [UInt8]) throws {

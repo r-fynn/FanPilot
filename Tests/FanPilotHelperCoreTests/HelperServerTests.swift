@@ -375,7 +375,7 @@ final class HelperServerTests: XCTestCase {
     // MARK: Timers and shutdown
 
     func testIdleServerHasNoTimer() throws {
-        let (server, _, path) = try makeServer()
+        let (server, h, path) = try makeServer()
         XCTAssertNil(server.maintenanceInterval, "nothing connected, nothing owned: no timer")
 
         let client = try TestClient(path: path)
@@ -386,7 +386,9 @@ final class HelperServerTests: XCTestCase {
         XCTAssertEqual(server.maintenanceInterval, 1)
 
         try client.call(.auto(.all))
-        XCTAssertEqual(server.maintenanceInterval, 5)
+        XCTAssertEqual(server.maintenanceInterval, 1, "the watchdog keeps 1 Hz for a minute after a takeover")
+        h.clock.advance(FanWriter.watchdogActiveSeconds)
+        XCTAssertTrue(eventually { server.maintenanceInterval == 5 })
 
         client.connection.close()
         XCTAssertTrue(eventually { server.maintenanceInterval == nil }, "back to no timer after the last client leaves")

@@ -190,7 +190,7 @@ final class HelperEngineTests: XCTestCase {
         XCTAssertTrue(h.engine.holdList.isEmpty)
         XCTAssertFalse(h.engine.fanWriter.isOwned(0))
         XCTAssertTrue(logs.contains(.warning, "lease expired"))
-        XCTAssertEqual(h.smc.writtenKeys.suffix(2).first, "F0md", "release writes the mode first")
+        XCTAssertEqual(h.smc.writtenKeys.last, "F0md", "release writes the mode (and nothing below the minimum)")
     }
 
     func testLeaseIsCappedByTheConfiguredMaximum() {
@@ -475,9 +475,15 @@ final class HelperEngineTests: XCTestCase {
         XCTAssertEqual(h.engine.desiredTickInterval, 1)
 
         h.send(.auto(.all))
+        XCTAssertEqual(h.engine.desiredTickInterval, 1, "the watchdog keeps 1 Hz for a minute after a takeover")
+        h.engine.connectionClosed(1)
+        XCTAssertEqual(h.engine.desiredTickInterval, 1, "with or without clients")
+
+        h.connect(2)
+        h.clock.advance(FanWriter.watchdogActiveSeconds)
         XCTAssertEqual(h.engine.desiredTickInterval, 5)
 
-        h.engine.connectionClosed(1)
+        h.engine.connectionClosed(2)
         XCTAssertNil(h.engine.desiredTickInterval)
     }
 

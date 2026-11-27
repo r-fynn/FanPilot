@@ -75,6 +75,10 @@ public struct RetryPolicy: Equatable, Sendable {
     /// Attempts for re-asserting a mode the OS reverted; short, because this runs every second.
     public var reassertAttempts = 3
     public var reassertBackoff: TimeInterval = 0.1
+    /// Pause before the mode is read once more after a takeover gave up. Measured on an M4 Pro: a
+    /// mode write the SMC reported as failed (0x82) landed later anyway and left the fan in manual
+    /// mode with target 0. A fifth of a second is long enough to see it, short enough for a request.
+    public var engageSettle: TimeInterval = 0.2
 
     public init() {}
     public static let standard = RetryPolicy()
@@ -133,6 +137,12 @@ public struct HardwareOwnership: Equatable, Sendable {
     public var correctionTimes: [TimeInterval] = []
     /// The release to auto did not stick yet.
     public var releasePending = false
+    /// When the release first failed (for the "release stuck after N s" log line).
+    public var pendingSince: TimeInterval?
+    /// Periodic retries of a pending release so far, and when the next one is due
+    /// (`FanWriter.pendingRetryDelays`).
+    public var pendingRetries = 0
+    public var nextRetryAt: TimeInterval?
     /// The last target written to the log at info level (see `FanWriter.logStepFraction`).
     public var lastLoggedRPM: Double?
 }
@@ -152,18 +162,33 @@ public final class FanWriter {
     public private(set) var topology: FanTopology
     public var retry: RetryPolicy
 
+    /// True while the thermal failsafe is hot: every safety target is then the fan's live maximum
+    /// instead of `stuckReleaseFraction` of its range. Set by the engine.
+    public var emergency = false
+
     private let sleeper: (TimeInterval) -> Void
+    private let clock: () -> TimeInterval
     private var owned: [Int: HardwareOwnership] = [:]
     /// We wrote `Ftst = 1` and have not reset it yet.
     private var ftstActive = false
+    /// When the deferred `Ftst = 0` is due (see `ftstResetDelay`); nil if none is scheduled.
+    private var ftstResetDue: TimeInterval?
     private var dictSkipLogged = false
+    /// Watchdog state per fan index (see `sweep`).
+    private var watch: [Int: WatchState] = [:]
+    /// Last time a mode write to manual was attempted (or refused before writing).
+    private var lastEngageAt: TimeInterval?
 
+    /// - Parameter clock: monotonic seconds, for the pending-release back-off, the watchdog and the
+    ///   deferred `Ftst` reset. The engine passes its own clock so tests can drive it.
     public init(smc: SMCClient, topology: FanTopology, retry: RetryPolicy = .standard,
-                sleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }) {
+                sleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.smc = smc
         self.topology = topology
         self.retry = retry
         self.sleeper = sleep
+        self.clock = clock
     }
 
     /// Replaces the topology after re-discovery (wake). Ownership records are kept.
@@ -300,38 +325,71 @@ public final class FanWriter {
         }
         if let failure = result {
             let firstFailure = !record.releasePending
-            record.releasePending = true
+            let now = clock()
+            if firstFailure {
+                record.releasePending = true
+                record.pendingSince = now
+                record.pendingRetries = 0
+            } else {
+                record.pendingRetries += 1
+            }
+            let delays = Self.pendingRetryDelays
+            record.nextRetryAt = now + delays[min(firstFailure ? 0 : record.pendingRetries, delays.count - 1)]
             owned[index] = record
             holdSafeSpeedWhileStuck(info, record: record)
-            // Logged loudly once; the 1 Hz retries stay quiet so a stuck key cannot flood the log.
+            // Logged loudly once; the retries stay quiet so a stuck key cannot flood the log.
             if firstFailure {
-                HelperLog.critical("fan \(index): cannot return to auto (\(failure)); will keep retrying")
+                HelperLog.critical("fan \(index): cannot return to auto (\(failure)); will keep retrying [\(snapshotText(info))]")
             } else {
                 HelperLog.debug("fan \(index): release still pending (\(failure))")
             }
             return .pending(detail: failure)
         }
+        if record.releasePending, let since = record.pendingSince {
+            HelperLog.info("fan \(index): release stuck after \(Int((clock() - since).rounded())) s; back in system control now")
+        }
 
         // 2. Best effort: put the pre-takeover target back. The firmware ignores it in auto mode.
-        // Only if we wrote one: a failed takeover that never got that far leaves the key alone.
+        // Only if we wrote one: a failed takeover that never got that far leaves the key alone. And
+        // never a value below the fan's minimum: that is macOS's idle-stop 0, pointless in auto and
+        // a stopped fan if the mode write we just verified is undone by a late-landing one.
         if record.targetWritten, let original = record.originalTarget, let tgKey = SMCKeys.fan(index, .target) {
-            do { try writeKey(tgKey, original, fan: info) } catch {
-                HelperLog.debug("fan \(index): could not restore original target: \(error)")
+            if isRestorable(original, key: tgKey, info: info) {
+                do { try writeKey(tgKey, original, fan: info) } catch {
+                    HelperLog.debug("fan \(index): could not restore original target: \(error)")
+                }
+            } else {
+                HelperLog.debug("fan \(index): original target is below the fan minimum; not restored")
             }
         }
         owned[index] = nil
 
-        // 3. Last fan out: undo the Ftst unlock we set.
-        if ftstActive, owned.isEmpty, info.hasFtst {
-            do {
-                try writeKey(SMCKeys.fanTest, [0], fan: info)
-                ftstActive = false
-            } catch {
-                HelperLog.warning("could not reset Ftst: \(error)")
-            }
+        // 3. Last fan out: undo the Ftst unlock we set, but not right away (`ftstResetDelay`).
+        if ftstActive, owned.isEmpty {
+            ftstResetDue = clock() + Self.ftstResetDelay
         }
         return .released
     }
+
+    /// True if `bytes` (the original target) decode to an RPM at or above the fan's live minimum.
+    private func isRestorable(_ bytes: [UInt8], key: FourCC, info: FanInfo) -> Bool {
+        guard let live = try? smc.keyInfo(key), let limits = liveLimits(info) else { return false }
+        let value = SMCValue(key: key, info: live, bytes: bytes)
+        guard let rpm = FanKeyReader.rpm(from: value) else { return false }
+        return rpm >= limits.min
+    }
+
+    /// Back-off of the periodic retries of a pending release, in seconds after the previous attempt;
+    /// the last step repeats. Measured on an M4 Pro: a refused `F1Md` stayed refused for 42 minutes,
+    /// and retrying it every tick (five writes with sleeps each time) only added SMC traffic and blocked
+    /// the engine queue. The read-only safety check (`sweep`) still runs every second.
+    public static let pendingRetryDelays: [TimeInterval] = [1, 2, 5, 10]
+
+    /// `Ftst = 0` waits this long after the last owned fan was released. Measured on an M4 Pro: a
+    /// failing takeover of one fan and the release of the other toggled `Ftst` 1/0/1/0/1 within five
+    /// seconds, right before fan 1 ended up stuck in manual mode with `FBAD` latched. A re-take inside
+    /// the window keeps the unlock as it is.
+    public static let ftstResetDelay: TimeInterval = 5
 
     /// Share of the fan's range held while a release cannot stick (see `holdSafeSpeedWhileStuck`).
     public static let stuckReleaseFraction = 0.6
@@ -339,22 +397,97 @@ public final class FanWriter {
     /// A fan whose release is refused stays in manual mode at whatever target it had, which can be 0:
     /// measured on an M4 Pro, a takeover racing macOS's idle fan-stop (mode 3) left fan 1 in manual
     /// with target 0, every write to `F1Md` refused (SMC 0x82), and the fan stopped under load for
-    /// 35 minutes. Until auto sticks, keep such a fan at a cooling speed: the last applied target or
-    /// `stuckReleaseFraction` of its range, whichever is higher. Best effort; the retries continue.
+    /// 42 minutes. Until auto sticks, keep such a fan at a cooling speed (`safeTarget`). Best effort;
+    /// the retries continue.
     private func holdSafeSpeedWhileStuck(_ info: FanInfo, record: HardwareOwnership) {
-        guard FanKeyReader.mode(smc: smc, fan: info) == 1, info.maxRPM > info.minRPM else { return }
-        let floor = info.minRPM + Self.stuckReleaseFraction * (info.maxRPM - info.minRPM)
-        let safe = min(max(record.appliedRPM ?? 0, floor), info.maxRPM).rounded()
-        if let key = SMCKeys.fan(info.index, .target), let value = try? smc.read(key),
-           let current = FanKeyReader.rpm(from: value), current >= safe - Self.readbackToleranceRPM {
-            return
+        guard FanKeyReader.mode(smc: smc, fan: info) == 1 else { return }
+        _ = ensureSafeTarget(info, applied: record.appliedRPM, why: "release pending")
+    }
+
+    /// The speed for a fan in manual mode that nobody is steering properly: the fan's live maximum
+    /// while the failsafe is hot, else the last applied target or `stuckReleaseFraction` of the
+    /// range, whichever is higher. Nil if no plausible limits can be read.
+    public func safeTarget(fan index: Int, applied: Double? = nil) -> Double? {
+        guard let info = recoveryInfo(for: index) else { return nil }
+        return safeTarget(info, applied: applied)
+    }
+
+    private func safeTarget(_ info: FanInfo, applied: Double?) -> Double? {
+        guard let limits = liveLimits(info) else { return nil }
+        if emergency { return limits.max }
+        let floor = limits.min + Self.stuckReleaseFraction * (limits.max - limits.min)
+        return min(max(applied ?? 0, floor), limits.max).rounded()
+    }
+
+    /// The fan's live limits. A `FanInfo` built for recovery has 0/0 (discovery distrusted the fan),
+    /// so the keys are read every time; the discovered values are only a fallback.
+    private func liveLimits(_ info: FanInfo) -> (min: Double, max: Double)? {
+        if let live = try? FanKeyReader.limits(smc: smc, fan: info.index) { return live }
+        return info.maxRPM > info.minRPM && info.minRPM > 0 ? (info.minRPM, info.maxRPM) : nil
+    }
+
+    private func currentTarget(_ index: Int) -> Double? {
+        guard let key = SMCKeys.fan(index, .target), let value = try? smc.read(key) else { return nil }
+        return FanKeyReader.rawRPM(from: value).flatMap { $0.isFinite ? $0 : nil }
+    }
+
+    /// Writes the safety target unless the fan already holds at least that much.
+    /// - Returns: the target written, or nil if nothing was written (already safe, or it failed).
+    private func ensureSafeTarget(_ info: FanInfo, applied: Double?, why: String) -> Double? {
+        guard let safe = safeTarget(info, applied: applied) else {
+            HelperLog.critical("fan \(info.index): \(why) and no plausible limits to compute a safety target [\(snapshotText(info))]")
+            return nil
         }
+        if let current = currentTarget(info.index), current >= safe - Self.readbackToleranceRPM { return nil }
         do {
             try writeTarget(info, rpm: safe)
-            HelperLog.warning("fan \(info.index): release pending; holding \(Int(safe)) RPM so it never sits stopped")
+            HelperLog.warning("fan \(info.index): \(why); holding \(Int(safe)) RPM so it never sits stopped")
+            return safe
         } catch {
-            HelperLog.critical("fan \(info.index): release pending and the safety target was refused too: \(error)")
+            HelperLog.critical("fan \(info.index): \(why) and the safety target was refused too: \(error) [\(snapshotText(info))]")
+            return nil
         }
+    }
+
+    /// Writes the safety target (the maximum while `emergency`) to a fan whose release is pending,
+    /// if it reads manual. No mode write and no release attempt: the failsafe uses this so that a
+    /// stuck fan gets its maximum without a takeover that cannot work.
+    /// - Returns: true if the fan is pending and in manual mode (whether or not a write was needed).
+    @discardableResult
+    public func holdStuckFan(_ index: Int) -> Bool {
+        guard let record = owned[index], record.releasePending, let info = recoveryInfo(for: index),
+              FanKeyReader.mode(smc: smc, fan: info) == 1 else { return false }
+        _ = ensureSafeTarget(info, applied: record.appliedRPM, why: "release pending")
+        return true
+    }
+
+    /// One line for CRITICAL logs: mode, target, actual, `Ftst` and `FBAD`, as read right now.
+    public func snapshotText(fan index: Int) -> String {
+        guard let info = recoveryInfo(for: index) else { return "fan \(index): no mode key" }
+        return snapshotText(info)
+    }
+
+    private func snapshotText(_ info: FanInfo) -> String {
+        func rpm(_ suffix: SMCKeys.FanSuffix) -> String {
+            guard let key = SMCKeys.fan(info.index, suffix), let value = try? smc.read(key),
+                  let v = FanKeyReader.rawRPM(from: value) else { return "?" }
+            return FanKeyReader.rpmText(v)
+        }
+        let mode = FanKeyReader.mode(smc: smc, fan: info).map(String.init) ?? "?"
+        let ftst = (try? smc.read(SMCKeys.fanTest)).flatMap { $0.bytes.first }.map(String.init) ?? "-"
+        let fbad = Self.fbadMask(smc).map { String(format: "0x%02X", $0) } ?? "-"
+        return "mode \(mode), target \(rpm(.target)), actual \(rpm(.actual)), Ftst \(ftst), FBAD \(fbad)"
+    }
+
+    /// `FBAD`: bit n set means the SMC flags fan n as faulty. Nil if the key is missing.
+    static func fbadMask(_ smc: SMCClient) -> UInt32? {
+        guard let value = try? smc.read(SMCKeys.badFans), !value.bytes.isEmpty, value.bytes.count <= 4 else { return nil }
+        return value.bytes.reduce(0) { $0 << 8 | UInt32($1) }
+    }
+
+    /// True if `FBAD` flags this fan; nil if the key is missing.
+    public func fbadFlag(fan index: Int) -> Bool? {
+        Self.fbadMask(smc).map { $0 & (1 << UInt32(index)) != 0 }
     }
 
     @discardableResult
@@ -396,6 +529,8 @@ public final class FanWriter {
             // Only we ever set Ftst (as part of a takeover), so a stale 1 is ours to clear.
             do {
                 try smc.write(SMCKeys.fanTest, bytes: [0])
+                ftstActive = false
+                ftstResetDue = nil
                 HelperLog.info("cleared leftover Ftst")
             } catch {
                 HelperLog.warning("could not clear leftover Ftst: \(error)")
@@ -403,6 +538,34 @@ public final class FanWriter {
         }
         return touched
     }
+
+    /// Performs the deferred `Ftst = 0` once `ftstResetDelay` has passed since the last release
+    /// (`force`: now, for shutdown, sleep and one-shot tools). Never while any fan is owned, which
+    /// includes a pending release: the unlock may be what lets that fan's mode write land.
+    public func resetFtstIfDue(now: TimeInterval, force: Bool = false) {
+        guard ftstActive, owned.isEmpty else {
+            if !owned.isEmpty { ftstResetDue = nil }
+            return
+        }
+        let due = ftstResetDue ?? now
+        guard force || now >= due else { return }
+        guard let key = try? smc.keyInfo(SMCKeys.fanTest), key.type == .ui8, key.size == 1, key.isWritable else {
+            ftstActive = false
+            ftstResetDue = nil
+            return
+        }
+        do {
+            try smc.write(SMCKeys.fanTest, bytes: [0])
+            ftstActive = false
+            ftstResetDue = nil
+        } catch {
+            HelperLog.warning("could not reset Ftst: \(error)")
+            ftstResetDue = now + Self.ftstResetDelay
+        }
+    }
+
+    /// True while a deferred `Ftst = 0` is waiting.
+    public var ftstResetPending: Bool { ftstActive && ftstResetDue != nil }
 
     /// Fan indices worth checking for a stuck mode byte: `FNum` (at most ten), or all ten single-digit
     /// slots if `FNum` cannot be read. Never relies on discovery.
@@ -441,14 +604,159 @@ public final class FanWriter {
         return nil
     }
 
-    /// Retries releases that have not stuck yet (called every tick; one attempt each).
+    /// Retries releases that have not stuck yet, one attempt each.
+    /// - Parameter now: only fans whose back-off slot (`pendingRetryDelays`) has come are retried;
+    ///   nil retries every pending fan at once.
     @discardableResult
-    public func retryPendingReleases() -> [Int: ReleaseOutcome] {
+    public func retryPendingReleases(now: TimeInterval? = nil) -> [Int: ReleaseOutcome] {
         var outcomes: [Int: ReleaseOutcome] = [:]
         for index in pendingReleases {
+            if let now, let due = owned[index]?.nextRetryAt, now < due { continue }
             outcomes[index] = release(fan: index, reason: "retrying pending release", attempts: 1)
         }
         return outcomes
+    }
+
+    // MARK: Watchdog
+
+    /// Why the watchdog flagged a fan. The raw value is what the status reply carries.
+    public enum Fault: String, Equatable, Sendable {
+        /// Manual mode with no verified FanPilot target (a late-landing mode write, another tool).
+        case manualWithoutOwner = "manual without owner"
+        /// Manual mode with a target below the fan's minimum: the fan stops.
+        case targetBelowMinimum = "target below minimum"
+        /// Held in manual mode but turning slower than `watchdogStoppedRPM` for `watchdogGraceSeconds`.
+        case stoppedWhileHeld = "stopped while held"
+        /// The SMC flags the fan as faulty (latched until reboot, measured on an M4 Pro).
+        case fbad = "FBAD"
+    }
+
+    /// A held fan turning slower than this is treated as stopped. Measured on an M4 Pro: a running
+    /// fan never reads below its 2317 RPM minimum, a stopped one reads 0.
+    public static let watchdogStoppedRPM = 300.0
+    /// How long a held fan may read stopped before it is a fault: spin-up from 0 to the minimum
+    /// takes a few seconds, and a false alarm would cost the user's trust in the real one.
+    public static let watchdogGraceSeconds: TimeInterval = 10
+    /// The engine keeps ticking every second for this long after any takeover attempt, with or
+    /// without clients: the incident's stuck fan appeared right after a failed takeover.
+    public static let watchdogActiveSeconds: TimeInterval = 60
+
+    private struct WatchState {
+        var lowSince: TimeInterval?
+        var fault: Fault?
+    }
+
+    /// The watchdog's verdict for a fan, if any.
+    public func fault(of index: Int) -> Fault? { watch[index]?.fault }
+
+    /// True while the engine should keep its 1 Hz tick for the writer's sake: shortly after a
+    /// takeover attempt, while a release is pending, a fault is raised or a stopped held fan is being
+    /// timed, or a deferred `Ftst` reset is waiting.
+    public func needsFrequentChecks(now: TimeInterval) -> Bool {
+        if let last = lastEngageAt, now - last < Self.watchdogActiveSeconds { return true }
+        if !pendingReleases.isEmpty || ftstResetPending { return true }
+        return watch.values.contains { $0.fault != nil || $0.lowSince != nil }
+    }
+
+    /// The safety net under everything else, run every tick for every fan with a mode key, owned or
+    /// not. Reads mode, target, actual speed and `FBAD`; for a fan in manual mode that
+    ///  - has no verified FanPilot target (not owned, or owned without one),
+    ///  - has a target below its live minimum, or
+    ///  - is owned or held and reads below `watchdogStoppedRPM` for `watchdogGraceSeconds`,
+    /// it writes the safety target (`safeTarget`), then returns the fan to auto unless the engine
+    /// holds it, and logs CRITICAL with a snapshot once per episode. A pending release is held at the
+    /// safety target here every second; its writes to auto follow `pendingRetryDelays`.
+    ///
+    /// Measured on an M4 Pro: after a failed takeover a mode write landed late and left fan 1 in
+    /// manual with target 0 and 0 RPM for 42 minutes; nothing in FanPilot looked at it again.
+    ///
+    /// - Parameter held: fans the engine holds for a client or the failsafe; these are never released here.
+    /// - Returns: the faults raised in this pass (new or changed).
+    @discardableResult
+    public func sweep(now: TimeInterval, held: Set<Int>) -> [Int: Fault] {
+        var raised: [Int: Fault] = [:]
+        let badMask = Self.fbadMask(smc)
+        // While the OS ducks the fans (`DICT`) a low target is its doing, as in `reassertAll`; only a
+        // fan that has actually stopped (`stoppedWhileHeld`) is acted on then.
+        let ducking = topology.hasDICT && FanKeyReader.dictFlag(smc: smc) == true
+        let indices = recoveryIndices()
+        for index in watch.keys where !indices.contains(index) { watch[index] = nil }
+        for index in indices {
+            guard let info = recoveryInfo(for: index) else {
+                watch[index] = nil
+                continue
+            }
+            var state = watch[index] ?? WatchState()
+            let mode = FanKeyReader.mode(smc: smc, fan: info)
+            let target = currentTarget(index)
+            let actual = try? FanKeyReader.readRPM(smc: smc, fan: index, suffix: .actual)
+            let record = owned[index]
+            let manual = mode == 1
+
+            if manual, record != nil || held.contains(index), let actual, actual < Self.watchdogStoppedRPM {
+                if state.lowSince == nil { state.lowSince = now }
+            } else {
+                state.lowSince = nil
+            }
+
+            var problem: Fault?
+            if manual {
+                if record == nil || (record?.appliedRPM == nil && record?.releasePending == false) {
+                    problem = .manualWithoutOwner
+                } else if !ducking, let target, let limits = liveLimits(info), target < limits.min - Self.readbackToleranceRPM {
+                    problem = .targetBelowMinimum
+                }
+                if let since = state.lowSince, now - since >= Self.watchdogGraceSeconds {
+                    problem = .stoppedWhileHeld
+                }
+            }
+
+            if let problem {
+                if state.fault != problem {
+                    HelperLog.critical("fan \(index): watchdog: \(problem.rawValue) [\(snapshotText(info))]")
+                    raised[index] = problem
+                }
+                state.fault = problem
+                watch[index] = state
+                secure(info, record: record, held: held.contains(index), why: "watchdog: \(problem.rawValue)")
+            } else {
+                let stuck = manual && record?.releasePending == true
+                if stuck, let record { holdSafeSpeedWhileStuck(info, record: record) }
+                let bad = badMask.map { $0 & (1 << UInt32(index)) != 0 } ?? false
+                // A fault whose release is still pending is not over just because the safety target holds.
+                let keep = stuck && state.fault != nil && state.fault != .fbad
+                let next: Fault? = keep ? state.fault : (bad ? .fbad : nil)
+                if next != state.fault {
+                    if next == .fbad {
+                        HelperLog.critical("fan \(index): FBAD flags this fan as faulty [\(snapshotText(info))]")
+                        raised[index] = .fbad
+                    } else if let old = state.fault {
+                        HelperLog.info("fan \(index): watchdog: \(old.rawValue) cleared [\(snapshotText(info))]")
+                    }
+                }
+                state.fault = next
+                watch[index] = state
+            }
+        }
+        return raised
+    }
+
+    /// The watchdog's action: a safe target first (so a late-landing mode write can never leave the
+    /// fan at 0), then back to auto unless the engine holds the fan. A pending release is not retried
+    /// here; `retryPendingReleases` does that on its back-off.
+    private func secure(_ info: FanInfo, record: HardwareOwnership?, held: Bool, why: String) {
+        let index = info.index
+        if let written = ensureSafeTarget(info, applied: record?.appliedRPM, why: why),
+           owned[index] != nil, owned[index]?.releasePending == false {
+            // The safety target is now what we hold; reassertion must not "correct" it back down.
+            owned[index]?.appliedRPM = written
+        }
+        guard !held else { return }
+        if let record {
+            if !record.releasePending { _ = release(fan: index, reason: why) }
+        } else {
+            _ = forceRelease(fan: index, reason: why)
+        }
     }
 
     // MARK: Reassertion (docs/SPEC.md 2.9)
@@ -529,9 +837,14 @@ public final class FanWriter {
     // MARK: Internals
 
     /// A fan whose last release did not stick must get back to auto before it can be taken again.
+    /// One attempt, and only when the back-off slot has come: a client retrying its takeover must
+    /// not turn into a burst of refused writes, nor block its request for seconds.
     private func finishPendingRelease(_ info: FanInfo) throws {
-        guard owned[info.index]?.releasePending == true else { return }
-        if case .pending(let detail) = release(fan: info.index, reason: "finishing pending release before takeover") {
+        guard let record = owned[info.index], record.releasePending else { return }
+        if let due = record.nextRetryAt, clock() < due {
+            throw FanWriterError.modeRejected(fan: info.index, detail: "previous release is still pending; next attempt in \(Int((due - clock()).rounded(.up))) s")
+        }
+        if case .pending(let detail) = release(fan: info.index, reason: "finishing pending release before takeover", attempts: 1) {
             throw FanWriterError.modeRejected(fan: info.index, detail: "previous release is still pending: \(detail)")
         }
     }
@@ -551,6 +864,7 @@ public final class FanWriter {
     private func engage(_ info: FanInfo, attempts: Int, backoff: TimeInterval) throws -> Bool {
         let index = info.index
         let isNew = owned[index] == nil
+        lastEngageAt = clock()
         if isNew {
             // 0. Capture the originals once per ownership, before anything is written.
             var record = HardwareOwnership(fan: index)
@@ -577,20 +891,42 @@ public final class FanWriter {
         if info.hasFtst { setFtst(info) }
 
         // 3. Manual mode, verified, with retries (thermalmonitord may reclaim it).
+        var smcErrors = 0
         let failure = retrying(attempts, backoff: backoff) { attempt in
             if attempt > 0, info.hasFtst { self.setFtst(info) }
-            try self.writeMode(info, manual: true)
+            do { try self.writeMode(info, manual: true) } catch {
+                smcErrors += 1
+                throw error
+            }
             let mode = FanKeyReader.mode(smc: self.smc, fan: info)
             return mode == 1 ? nil : "mode reads \(mode.map(String.init) ?? "unreadable") after writing manual"
         }
         if let failure {
-            if isNew { _ = release(fan: index, reason: "mode_rejected") }
+            HelperLog.warning("fan \(index): manual mode not accepted after \(max(attempts, 1)) attempts (\(smcErrors) SMC errors; last: \(failure)) [\(snapshotText(info))]")
+            if isNew {
+                _ = release(fan: index, reason: "mode_rejected")
+                secureLateManualMode(info)
+            }
             throw FanWriterError.modeRejected(fan: index, detail: failure)
         }
         return true
     }
 
+    /// After a failed takeover: looks once more, `engageSettle` later. A mode write the SMC reported
+    /// as refused can still land (measured on an M4 Pro: fan 1 ended in manual mode with target 0
+    /// after its takeover had given up and released). If it did, the fan gets a safe target FIRST and
+    /// is then returned to auto, so it never sits in manual mode at 0 RPM. A release that is already
+    /// pending is holding a safe target and retries on its own.
+    private func secureLateManualMode(_ info: FanInfo) {
+        sleeper(retry.engageSettle)
+        guard FanKeyReader.mode(smc: smc, fan: info) == 1, owned[info.index]?.releasePending != true else { return }
+        HelperLog.critical("fan \(info.index): manual mode landed after the takeover gave up; setting a safe target, then returning it to auto [\(snapshotText(info))]")
+        _ = ensureSafeTarget(info, applied: nil, why: "late manual mode after a failed takeover")
+        _ = forceRelease(fan: info.index, reason: "late manual mode after a failed takeover")
+    }
+
     private func setFtst(_ info: FanInfo) {
+        ftstResetDue = nil
         do {
             try writeKey(SMCKeys.fanTest, [1], fan: info)
             ftstActive = true

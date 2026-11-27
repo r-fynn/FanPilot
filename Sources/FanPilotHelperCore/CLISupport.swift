@@ -137,6 +137,7 @@ public enum CLISupport {
         switch mode {
         case 0: return "auto"
         case 1: return "manual"
+        case Int(FanKeyReader.idleStopMode): return "idle stop"
         default: return "mode \(mode)"
         }
     }

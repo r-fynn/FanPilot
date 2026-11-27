@@ -15,10 +15,10 @@ final class FanWriterTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeWriter(_ smc: MockSMC) -> (FanWriter, SleepRecorder) {
+    private func makeWriter(_ smc: MockSMC, clock: FakeClock = FakeClock()) -> (FanWriter, SleepRecorder) {
         let sleeper = SleepRecorder()
         let writer = FanWriter(smc: smc, topology: FanTopology.discover(smc: smc),
-                               sleep: { sleeper.record($0) })
+                               sleep: { sleeper.record($0) }, clock: { clock.now })
         return (writer, sleeper)
     }
 
@@ -542,11 +542,36 @@ final class FanWriterTests: XCTestCase {
 
         XCTAssertEqual(writer.release(fan: 0, reason: "test"), .released)
 
-        XCTAssertEqual(smc.writtenKeys, ["F0md", "F0Tg"], "md = 0 FIRST, then the best-effort target restore")
+        XCTAssertEqual(smc.writtenKeys, ["F0md"], "md = 0 FIRST; the original target 0 is below the minimum and not restored")
         XCTAssertEqual(smc.writes(to: "F0md"), [[0]])
-        XCTAssertEqual(smc.writes(to: "F0Tg"), [f(0)], "original target restored")
         XCTAssertFalse(writer.isOwned(0))
         XCTAssertEqual(smc.byte("F0md"), 0)
+    }
+
+    func testReleaseRestoresAnOriginalTargetAtOrAboveTheMinimum() throws {
+        let smc = MockSMC.appleSilicon()
+        smc.setFloat("F0Tg", 1800, attributes: 0xD4)
+        let (writer, _) = makeWriter(smc)
+        try writer.takeover(fan: 0, rpm: 3000)
+        smc.clearWrites()
+
+        XCTAssertEqual(writer.release(fan: 0, reason: "test"), .released)
+        XCTAssertEqual(smc.writtenKeys, ["F0md", "F0Tg"], "md = 0 FIRST, then the best-effort target restore")
+        XCTAssertEqual(smc.writes(to: "F0Tg"), [f(1800)])
+    }
+
+    /// Restoring macOS's idle-stop 0 is pointless in auto and stops the fan if a late mode write
+    /// puts it back in manual: release never writes a target below the fan's minimum.
+    func testReleaseNeverWritesATargetBelowTheMinimum() throws {
+        for original: Float in [0, 500, 1349] {
+            let smc = MockSMC.appleSilicon()
+            smc.setFloat("F0Tg", original, attributes: 0xD4)
+            let (writer, _) = makeWriter(smc)
+            try writer.takeover(fan: 0, rpm: 3000)
+            XCTAssertEqual(writer.release(fan: 0, reason: "test"), .released)
+            let low = smc.writes(to: "F0Tg").compactMap(SMCCodec.decodeFloat).filter { $0 < 1350 }
+            XCTAssertTrue(low.isEmpty, "original \(original): wrote \(low)")
+        }
     }
 
     func testReleaseOfAnUnownedFanDoesNothing() {
@@ -693,7 +718,8 @@ final class FanWriterTests: XCTestCase {
     func testFtstIsUnlockedBeforeTheModeAndResetAfterTheLastRelease() throws {
         let smc = MockSMC.appleSilicon()
         smc.setUInt8("Ftst", 0, attributes: 0xD0)
-        let (writer, _) = makeWriter(smc)
+        let clock = FakeClock()
+        let (writer, _) = makeWriter(smc, clock: clock)
 
         try writer.takeover(fan: 0, rpm: 3000)
         XCTAssertEqual(smc.writtenKeys, ["Ftst", "F0md", "F0Tg"])
@@ -705,6 +731,12 @@ final class FanWriterTests: XCTestCase {
         XCTAssertEqual(smc.byte("Ftst"), 1, "fan 1 is still ours, so Ftst stays set")
 
         writer.release(fan: 1, reason: "test")
+        XCTAssertEqual(smc.byte("Ftst"), 1, "the reset waits FanWriter.ftstResetDelay")
+        clock.advance(FanWriter.ftstResetDelay - 1)
+        writer.resetFtstIfDue(now: clock.now)
+        XCTAssertEqual(smc.byte("Ftst"), 1)
+        clock.advance(1)
+        writer.resetFtstIfDue(now: clock.now)
         XCTAssertEqual(smc.byte("Ftst"), 0)
         XCTAssertEqual(smc.writtenKeys.last, "Ftst", "Ftst = 0 comes last")
     }
