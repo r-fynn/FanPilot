@@ -202,28 +202,32 @@ enum ReadCommands {
         _ = reader.sample()  // primes the reader
         var printed = 0
         while !interrupt.isRaised {
-            Thread.sleep(forTimeInterval: interval)
-            guard let s = reader.sample() else { continue }
-            let system = systemWatts()
-            if json {
-                var fields: [String: Any] = [
-                    "t": Date().timeIntervalSince1970, "soc": s.socW, "cpu": s.cpuW, "gpu": s.gpuW,
-                    "ane": s.aneW, "dram": s.dramW,
-                ]
-                fields["system"] = system ?? NSNull()
-                if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
-                   let text = String(data: data, encoding: .utf8) {
-                    print(text)
+            // A command line loop has no run loop draining autoreleased Foundation objects.
+            let done: Bool = autoreleasepool {
+                Thread.sleep(forTimeInterval: interval)
+                guard let s = reader.sample() else { return false }
+                let system = systemWatts()
+                if json {
+                    var fields: [String: Any] = [
+                        "t": Date().timeIntervalSince1970, "soc": s.socW, "cpu": s.cpuW, "gpu": s.gpuW,
+                        "ane": s.aneW, "dram": s.dramW,
+                    ]
+                    fields["system"] = system ?? NSNull()
+                    if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+                       let text = String(data: data, encoding: .utf8) {
+                        print(text)
+                    }
+                } else {
+                    let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+                    let sys = system.map { String(format: "%.1f W", $0) } ?? "-"
+                    print(String(format: "%@  SoC %.1f W  (CPU %.1f  GPU %.1f  ANE %.1f  DRAM %.1f)  system %@",
+                                 stamp, s.socW, s.cpuW, s.gpuW, s.aneW, s.dramW, sys))
                 }
-            } else {
-                let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-                let sys = system.map { String(format: "%.1f W", $0) } ?? "-"
-                print(String(format: "%@  SoC %.1f W  (CPU %.1f  GPU %.1f  ANE %.1f  DRAM %.1f)  system %@",
-                             stamp, s.socW, s.cpuW, s.gpuW, s.aneW, s.dramW, sys))
+                fflush(stdout)
+                printed += 1
+                return limit.map { printed >= $0 } ?? false
             }
-            fflush(stdout)
-            printed += 1
-            if let limit, printed >= limit { break }
+            if done { break }
         }
         return ExitCode.ok
     }
