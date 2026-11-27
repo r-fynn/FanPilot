@@ -214,7 +214,7 @@ public final class HelperEngine {
     // MARK: - Introspection
 
     public var connectionCount: Int { connections.count }
-    public var failsafeStatus: FailsafeStatus { failsafe.status }
+    public var failsafeStatus: FailsafeStatus { statusWithSensor() }
     public var fanWriter: FanWriter { writer }
 
     public var holdList: [HoldInfo] {
@@ -501,7 +501,7 @@ public final class HelperEngine {
         }
         var dict: Int?
         if topology.hasDICT, let flag = FanKeyReader.dictFlag(smc: smc) { dict = flag ? 1 : 0 }
-        return StatusReply(fans: fans, failsafe: failsafe.status, lastError: lastError, dict: dict)
+        return StatusReply(fans: fans, failsafe: statusWithSensor(), lastError: lastError, dict: dict)
     }
 
     // MARK: - Maintenance tick
@@ -583,6 +583,22 @@ public final class HelperEngine {
 
     // MARK: - Failsafe plumbing
 
+    /// Name of the sensor that tripped the current hot failsafe, for the status reply.
+    private var tripSensor: String?
+
+    private func statusWithSensor() -> FailsafeStatus {
+        var status = failsafe.status
+        if status.reason == "hot_sensor" { status.sensor = tripSensor }
+        return status
+    }
+
+    /// `Tp04 (raw 90.0 C)` becomes `Tp04`.
+    static func shortSensorName(_ name: String?) -> String? {
+        guard let name else { return nil }
+        let short = name.components(separatedBy: " (raw").first ?? name
+        return short.isEmpty ? nil : short
+    }
+
     private func sampleHotSet(now: TimeInterval) {
         let reading = hotSet.read()
         lastHotReading = reading
@@ -592,6 +608,7 @@ public final class HelperEngine {
 
         switch transition {
         case .enteredHot(let temp):
+            tripSensor = Self.shortSensorName(reading.hottest)
             HelperLog.critical("FAILSAFE: \(reading.hottest ?? "hot set") at \(String(format: "%.1f", temp)) C >= \(Int(failsafe.triggerC)) C, forcing all fans to maximum")
             recordError("failsafe: \(String(format: "%.1f", temp)) C, fans forced to maximum")
             forceMissingFansToMaximum(now: now)

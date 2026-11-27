@@ -296,11 +296,14 @@ public struct FailsafeStatus: Hashable, Sendable, Codable {
     public var reason: String?
     /// The temperature that triggered it, if known.
     public var tempC: Double?
+    /// The hottest sensor when it tripped (key or id, as the helper names it). Absent from older helpers.
+    public var sensor: String?
 
-    public init(active: Bool = false, reason: String? = nil, tempC: Double? = nil) {
+    public init(active: Bool = false, reason: String? = nil, tempC: Double? = nil, sensor: String? = nil) {
         self.active = active
         self.reason = reason
         self.tempC = tempC
+        self.sensor = sensor
     }
 
     public static let inactive = FailsafeStatus()

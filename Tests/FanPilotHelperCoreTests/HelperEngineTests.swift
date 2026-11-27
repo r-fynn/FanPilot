@@ -950,6 +950,20 @@ final class HelperEngineTests: XCTestCase {
         XCTAssertEqual(h.smc.float("F0Tg"), 5349)
     }
 
+    func testFailsafeStatusNamesTheSensorThatTrippedIt() throws {
+        let h = EngineHarness()
+        h.connect()
+        h.send(.set(fan: 0, rpm: 2500, ttl: nil))
+        h.overheat(98)
+        let status = h.engine.failsafeStatus
+        XCTAssertTrue(status.active)
+        XCTAssertNotNil(status.sensor)
+        XCTAssertFalse(status.sensor?.contains("(raw") ?? false)
+        // A status from an older helper has no sensor field and still decodes.
+        let old = try JSONDecoder().decode(FailsafeStatus.self, from: Data(#"{"active":true,"reason":"hot_sensor","tempC":97}"#.utf8))
+        XCTAssertNil(old.sensor)
+    }
+
     // MARK: Failsafe fallbacks and recovery that does not depend on discovery
 
     func testFailsafeHandsAClientHeldFanBackToAutoWhenMaximumCannotBeWritten() {
