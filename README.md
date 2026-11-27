@@ -147,6 +147,7 @@ git clone https://github.com/zyvren/FanPilot.git
 cd FanPilot
 swift build                      # debug build of every target
 swift test                       # unit tests; none of them writes to the hardware
+Tools/TestRunner/run.sh          # the same tests with only the Command Line Tools (no Xcode, no XCTest)
 scripts/build_app.sh             # builds build/FanPilot.app (release, ad-hoc signed)
 scripts/make_dmg.sh              # packages dist/FanPilot-<version>.dmg (add --build to build first)
 ```
