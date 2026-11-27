@@ -836,12 +836,21 @@ def map_row(fan, duty, status, rows, reqs, began, now, window):
             "fan_rpm": mean([r.get("fan_rpm_mean") for r in w]), "tok_s": mean(tps)}
 
 
+def mean_steady(rows, now, window, tol):
+    """Duty-cycled load: steady when the hot-set mean of the last window is within tol of the one before."""
+    def wmean(lo, hi):
+        v = [r["hotset"] for r in rows if lo <= r.get("t", 0) < hi and _num(r.get("hotset"))]
+        return statistics.fmean(v) if len(v) >= 3 else None
+    a, b = wmean(now - 2 * window, now - window), wmean(now - window, now + 1)
+    return a is not None and b is not None and abs(b - a) < tol
+
+
 def fit_fans(table):
     """Per fan level (>=2 settled/over rows with distinct watts): hotset_c = a + R * soc_w."""
     fits = {}
     for fan in sorted({r["fan_pct"] for r in table}):
         pts = [(r["soc_w"], r["hotset_c"], r["tok_s"]) for r in table if r["fan_pct"] == fan
-               and r["status"] in ("settled", "over") and r["soc_w"] is not None and r["hotset_c"] is not None]
+               and r["status"] in ("settled", "not settled", "over") and r["soc_w"] is not None and r["hotset_c"] is not None]
         xs, ys = [p[0] for p in pts], [p[1] for p in pts]
         if len(pts) < 2 or max(xs) - min(xs) < 1e-6:
             continue
@@ -969,6 +978,15 @@ def run_map(args):
             if time.time() >= deadline:
                 raise RuntimeError(f"fans stayed stopped by macOS for {args.prewarm_max:.0f} s")
             time.sleep(2)
+        # The first request also loads the model (minutes for a large one): no cell may include that.
+        warm_deadline = time.time() + 900
+        while not any(r.get("ok") for r in reqs):
+            if load_err:
+                raise RuntimeError(load_err[0])
+            if time.time() >= warm_deadline:
+                raise RuntimeError("no request completed within 900 s (model load?)")
+            time.sleep(2)
+        log("model warm; starting the grid")
         for fan in fans:
             for d in duties:
                 for attempt in range(1, CAL_ATTEMPTS + 1):
@@ -1002,7 +1020,7 @@ def run_map(args):
                         if now - began >= args.cal_max:
                             status = "not settled"
                             break
-                        if now - began >= args.cal_window and is_steady(sampler.rows, now, args.cal_window, args.cal_tol):
+                        if now - began >= 2 * args.cal_window and mean_steady(sampler.rows, now, args.cal_window, args.cal_tol):
                             break
                     if status != "invalid" or attempt == CAL_ATTEMPTS:
                         break
