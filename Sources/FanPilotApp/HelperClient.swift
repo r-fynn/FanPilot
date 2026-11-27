@@ -40,6 +40,11 @@ enum HelperUpdate {
 /// - on quit sends `auto all` and waits up to two seconds for the reply (fire and forget could be lost).
 final class HelperClient: @unchecked Sendable {
     static let backoffSteps: [TimeInterval] = [1, 2, 4, 8, 30]
+    /// A `set` can block the helper for several seconds (mode retries 8 x 0.25 s, a pending-release
+    /// attempt, the 0.2 s re-check after a failed takeover, target retries). Measured on an M4 Pro:
+    /// the old 3 s timeout dropped the connection mid-takeover, which released both fans and started
+    /// the incident. Status and heartbeat keep the short default.
+    static let setTimeout: TimeInterval = 10
 
     private let queue = DispatchQueue(label: "com.fanpilot.helper-client", qos: .userInitiated)
     private let socketPath: String
@@ -131,7 +136,7 @@ final class HelperClient: @unchecked Sendable {
                 do {
                     switch command {
                     case .rpm(let rpm):
-                        let reply = try exchange(conn, .set(fan: fan, rpm: rpm, ttl: ttl))
+                        let reply = try exchange(conn, .set(fan: fan, rpm: rpm, ttl: ttl), timeout: Self.setTimeout)
                         if reply.ok {
                             ownedExpected.insert(fan)
                         } else {

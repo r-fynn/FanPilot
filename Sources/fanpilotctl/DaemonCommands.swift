@@ -38,8 +38,17 @@ enum DaemonCommands {
             print(CLISupport.row([
                 "\(fan.index)", name, CLISupport.rpmText(fan.minRPM), CLISupport.rpmText(fan.maxRPM),
                 CLISupport.rpmText(fan.actualRPM), CLISupport.rpmText(fan.targetRPM), CLISupport.modeText(fan.mode),
-                fan.owned ? "yes" : "no", fan.owned ? String(format: "%.0f s", fan.leaseRemainS) : "-",
+                fan.releasePending == true ? "pending" : (fan.owned ? "yes" : "no"),
+                fan.owned && fan.releasePending != true ? String(format: "%.0f s", fan.leaseRemainS) : "-",
             ], widths: widths))
+        }
+        // A pending release is a fan the helper cannot hand back; a fault is the watchdog's finding.
+        for fan in status.fans where fan.releasePending == true || fan.fault != nil || fan.fbad == true {
+            var parts: [String] = []
+            if fan.releasePending == true { parts.append("release to auto pending (the helper holds a safety speed and keeps retrying)") }
+            if let fault = fan.fault { parts.append("watchdog: \(fault)") }
+            if fan.fbad == true { parts.append("FBAD set (cleared by a reboot)") }
+            print("FAN \(fan.index) PROBLEM: " + parts.joined(separator: "; ") + ". If it stays, run: sudo fanpilotctl auto all")
         }
         if status.failsafe.active {
             print("\nTHERMAL FAILSAFE ACTIVE (\(status.failsafe.reason ?? "?"), \(CLISupport.tempText(status.failsafe.tempC))): fans are forced to maximum")
