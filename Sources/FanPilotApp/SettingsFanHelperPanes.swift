@@ -17,8 +17,8 @@ struct FanPane: View {
                     RulesEditorView()
                 }
 
-                group("Gradual Speed Changes") {
-                    BoostOptionsView()
+                group("Rule Options") {
+                    BoostOptionsView(inSettings: true)
                 }
 
                 group("System Sleep") {
@@ -59,6 +59,16 @@ struct FanPane: View {
 
                 group("Smart Cooling") {
                     SmartCoolingView()
+                }
+
+                group("Advanced") {
+                    Toggle(isOn: $model.extras.showAllModes) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Show all modes")
+                            Text("Adds Max, Boost and Target to the mode picker.")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 Divider()

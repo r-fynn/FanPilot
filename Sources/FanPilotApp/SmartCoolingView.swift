@@ -3,53 +3,92 @@ import FanPilotKit
 import FanPilotSensors
 import SwiftUI
 
-/// Battery-aware cooling, power feedforward and Target gains (Fans pane).
+/// Smart Cooling settings (Fans pane): the few choices that matter up front, the tuning behind
+/// a collapsed "Advanced".
 struct SmartCoolingView: View {
     @EnvironmentObject var model: AppModel
+    @State private var advancedOpen = false
 
     var body: some View {
         let policy = model.settings.policy
-        VStack(alignment: .leading, spacing: 14) {
-            Text("These add to Boost, Curve and Target modes: the fans follow the highest of the mode\u{2019}s own demand and these. Auto, Manual and Max are unaffected.")
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Smart mode adds these to your curve. Boost and Target modes use them too.")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
-            batterySection(policy.battery)
-            Divider()
-            feedforwardSection(policy.feedforward)
-            Divider()
-            targetSection(policy.target)
-            Divider()
-            ceilingSection(policy.maxAutoPercent)
+            noiseLimit(policy.maxAutoPercent)
+            batteryToggle(policy.battery)
+            powerToggle(policy.feedforward)
+            SecondsSlider(title: "Speed up over", value: policy.boost.rampUpSeconds, range: 1...120,
+                          help: "How long the fans take to speed up. Applies to every mode.") { v in model.updateBoost { $0.rampUpSeconds = v } }
+            SecondsSlider(title: "Slow down over", value: policy.boost.rampDownSeconds, range: 1...120,
+                          help: "How long the fans take to slow down. Applies to every mode.") { v in model.updateBoost { $0.rampDownSeconds = v } }
+            SecondsSlider(title: "Wait before taking over", value: policy.boost.engageDelaySeconds, range: BoostSettings.engageDelayRange,
+                          help: "Short bursts of load stay with macOS.") { v in model.updateBoost { $0.engageDelaySeconds = v } }
+
+            DisclosureGroup("Advanced", isExpanded: $advancedOpen) {
+                VStack(alignment: .leading, spacing: 14) {
+                    batteryAdvanced(policy.battery)
+                    Divider()
+                    feedforwardAdvanced(policy.feedforward)
+                    Divider()
+                    targetSection(policy.target)
+                    Divider()
+                    SecondsSlider(title: "Hand back after", value: policy.boost.releaseDelaySeconds, range: 0...120,
+                                  help: "Once nothing asks for the fans and they are back at minimum.") { v in model.updateBoost { $0.releaseDelaySeconds = v } }
+                }
+                .padding(.top, 8)
+            }
         }
         .font(.system(size: 12))
     }
 
-    // MARK: Battery
+    // MARK: Visible
 
-    private func batterySection(_ battery: BatterySettings) -> some View {
+    private func noiseLimit(_ maxAuto: Double) -> some View {
+        row("Noise limit: never above") {
+            Stepper(value: Binding(get: { maxAuto }, set: { v in model.setMaxAutoPercent(v) }),
+                    in: Policy.maxAutoPercentRange, step: 5) {
+                Text("\(Int(maxAuto)) %").monospacedDigit()
+            }
+        }
+        .help("Caps what Smart Cooling, Boost and Target ask for. The safety limit still uses full speed.")
+    }
+
+    private func batteryToggle(_ battery: BatterySettings) -> some View {
+        let unit = model.temperatureUnit
+        return HStack(spacing: 10) {
+            Toggle("Keep the battery cool", isOn: Binding(get: { battery.enabled }, set: { v in model.updateBattery { $0.enabled = v } }))
+                .help("Speeds the fans up as the battery warms.")
+            Spacer(minLength: 8)
+            Text("from").foregroundStyle(.secondary)
+            Stepper(value: Binding(get: { battery.startC }, set: { v in
+                // Keep "strongest at" above the start so the stored value is the one in effect.
+                model.updateBattery { $0.startC = v; $0.fullC = max($0.fullC, v + 1) }
+            }), in: 25...50, step: 1) {
+                Text(Fmt.temperature(battery.startC, unit: unit)).monospacedDigit()
+            }
+            .disabled(!battery.enabled)
+        }
+    }
+
+    private func powerToggle(_ ff: FeedforwardSettings) -> some View {
+        Toggle("React to power draw", isOn: Binding(get: { ff.enabled }, set: { v in model.updateFeedforward { $0.enabled = v } }))
+            .help("Speeds the fans up when the chip\u{2019}s power jumps, before it heats up.")
+    }
+
+    // MARK: Advanced
+
+    private func batteryAdvanced(_ battery: BatterySettings) -> some View {
         let unit = model.temperatureUnit
         return VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: Binding(get: { battery.enabled }, set: { v in model.updateBattery { $0.enabled = v } })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Keep the battery cool")
-                    Text("Raises the fan speed as the battery warms, between the start and full temperatures.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-            }
-            row("Start at") {
-                Stepper(value: Binding(get: { battery.startC }, set: { v in model.updateBattery { $0.startC = v } }),
-                        in: 25...50, step: 1) {
-                    Text(Fmt.temperature(battery.startC, unit: unit)).monospacedDigit()
-                }
-            }
-            .help("Below this battery temperature the battery asks for nothing.")
-            row("Full request at") {
+            Text("Battery").font(.system(size: 12, weight: .semibold))
+            row("Strongest at") {
                 Stepper(value: Binding(get: { battery.fullC }, set: { v in model.updateBattery { $0.fullC = v } }),
                         in: (battery.startC + 1)...60, step: 1) {
                     Text(Fmt.temperature(battery.fullC, unit: unit)).monospacedDigit()
                 }
             }
-            .help("At and above this battery temperature the battery asks for its maximum.")
-            percentRow("Maximum", value: battery.maxPercent) { v in model.updateBattery { $0.maxPercent = v } }
+            .help("At and above this battery temperature the battery asks for its most.")
+            percentRow("Up to", value: battery.maxPercent) { v in model.updateBattery { $0.maxPercent = v } }
             HStack {
                 Text(batteryLive).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
@@ -64,17 +103,9 @@ struct SmartCoolingView: View {
         return "Battery now: \(Fmt.temperature(c, unit: model.temperatureUnit))\(asking)"
     }
 
-    // MARK: Power
-
-    private func feedforwardSection(_ ff: FeedforwardSettings) -> some View {
+    private func feedforwardAdvanced(_ ff: FeedforwardSettings) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: Binding(get: { ff.enabled }, set: { v in model.updateFeedforward { $0.enabled = v } })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("React to power draw")
-                    Text("Speeds the fans up as soon as the chip\u{2019}s power rises, before the temperature follows, then fades.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-            }
+            Text("Power draw").font(.system(size: 12, weight: .semibold))
             row("Ignore rises below") {
                 Stepper(value: Binding(get: { ff.deadbandW }, set: { v in model.updateFeedforward { $0.deadbandW = v } }),
                         in: 0...30, step: 1) {
@@ -89,21 +120,23 @@ struct SmartCoolingView: View {
                 }
             }
             .help("Fan range requested for each watt of power rise above the dead band.")
-            percentRow("Maximum", value: ff.maxPercent) { v in model.updateFeedforward { $0.maxPercent = v } }
+            percentRow("Up to", value: ff.maxPercent) { v in model.updateFeedforward { $0.maxPercent = v } }
             row("Fast average") {
-                Stepper(value: Binding(get: { ff.fastTauS }, set: { v in model.updateFeedforward { $0.fastTauS = v } }),
-                        in: 0.5...30, step: 0.5) {
+                Stepper(value: Binding(get: { ff.fastTauS }, set: { v in
+                    // The slow average is at least twice the fast one; keep the stored value in step.
+                    model.updateFeedforward { $0.fastTauS = v; $0.slowTauS = max($0.slowTauS, 2 * v) }
+                }), in: 0.5...30, step: 0.5) {
                     Text(String(format: "%.1f s", ff.fastTauS)).monospacedDigit()
                 }
             }
-            .help("Time constant of the quick power average: how fast a rise is noticed.")
+            .help("How fast a rise is noticed.")
             row("Slow average") {
                 Stepper(value: Binding(get: { ff.slowTauS }, set: { v in model.updateFeedforward { $0.slowTauS = v } }),
-                        in: 5...300, step: 5) {
+                        in: max(5, 2 * ff.fastTauS)...300, step: 5) {
                     Text(String(format: "%.0f s", ff.slowTauS)).monospacedDigit()
                 }
             }
-            .help("Time constant of the slow power average: how long a rise keeps asking before it fades.")
+            .help("How long a rise keeps asking before it fades. At least twice the fast average.")
             HStack {
                 Text(powerLive).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
@@ -151,18 +184,6 @@ struct SmartCoolingView: View {
         }
     }
 
-    // MARK: Ceiling
-
-    private func ceilingSection(_ maxAuto: Double) -> some View {
-        row("Highest automatic fan speed") {
-            Stepper(value: Binding(get: { maxAuto }, set: { v in model.setMaxAutoPercent(v) }),
-                    in: Policy.maxAutoPercentRange, step: 5) {
-                Text("\(Int(maxAuto)) %").monospacedDigit()
-            }
-        }
-        .help("Caps Boost, Curve, Target and Smart Cooling. Emergencies still use full speed.")
-    }
-
     // MARK: Rows
 
     private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -182,31 +203,3 @@ struct SmartCoolingView: View {
     }
 }
 
-/// "Battery 35.1 \u{00B0}C \u{2192} fans +3 % \u{00B7} Power rising \u{2192} fans +12 %": what the smart-cooling
-/// inputs ask of the fans right now, on top of the mode.
-struct SmartCoolingLine: View {
-    @EnvironmentObject var model: AppModel
-
-    var body: some View {
-        if let text {
-            Text(text)
-                .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
-                .help("What the battery temperature and the power draw ask of the fans, on top of the mode")
-        }
-    }
-
-    private var text: String? {
-        switch model.controlMode {
-        case .boost, .curve, .target: break
-        default: return nil
-        }
-        var battery: String?
-        if let percent = model.lastOutput?.batteryPercent {
-            let temperature = model.temps.battery.map { "Battery \(Fmt.temperature($0, unit: model.temperatureUnit))" } ?? "Battery"
-            battery = "\(temperature) \u{2192} fans +\(Int(percent.rounded())) %"
-        }
-        let power = model.lastOutput?.feedforwardPercent.map { "Power rising \u{2192} fans +\(Int($0.rounded())) %" }
-        let parts = [battery, power].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: " \u{00B7} ")
-    }
-}
