@@ -62,11 +62,32 @@ final class SensorEngineTests: XCTestCase {
     func testSensorThatDisappearsBecomesUnavailableNotRemoved() {
         let smc = Fixtures.m5ProSMC()
         let engine = Fixtures.engine(smc: smc)
-        let before = engine.refresh().readings.count
+        let t0 = Date()
+        let before = engine.refresh(now: t0).readings.count
         smc.remove("TB1T")
-        let snapshot = engine.refresh()
+        let held = engine.refresh(now: t0.addingTimeInterval(5))
+        XCTAssertEqual(held.reading(id: "smc:TB1T")?.valid, true, "the last value is held for a short while")
+        let snapshot = engine.refresh(now: t0.addingTimeInterval(SensorEngine.missingHoldSeconds + 1))
         XCTAssertEqual(snapshot.readings.count, before)
         XCTAssertEqual(snapshot.reading(id: "smc:TB1T")?.valid, false)
+    }
+
+    func testAParkedCoreKeepsItsLastValueBriefly() throws {
+        let smc = Fixtures.m5ProSMC()
+        let engine = Fixtures.engine(smc: smc)
+        let t0 = Date()
+        Fixtures.setTemp(smc, "Tp04", 71.3)
+        XCTAssertEqual(engine.refresh(now: t0).reading(id: "smc:Tp04")?.value ?? 0, 71.3, accuracy: 0.01)
+        Fixtures.setTemp(smc, "Tp04", 40)                // parked
+        let held = engine.refresh(now: t0.addingTimeInterval(3)).reading(id: "smc:Tp04")
+        XCTAssertEqual(held?.valid, true)
+        XCTAssertEqual(held?.value ?? 0, 71.3, accuracy: 0.01)
+        XCTAssertEqual(engine.refresh(now: t0.addingTimeInterval(12)).reading(id: "smc:Tp04")?.valid, false,
+                       "parked longer than the hold: N/A")
+        Fixtures.setTemp(smc, "Tp04", 131)               // out of range: never covered by an old value
+        let hot = engine.refresh(now: t0.addingTimeInterval(13)).reading(id: "smc:Tp04")
+        XCTAssertEqual(hot?.valid, false)
+        XCTAssertEqual(hot?.value, 131)
     }
 
     func testRevalidateAddsNewlyValidSensorsAndKeepsShownOnes() throws {

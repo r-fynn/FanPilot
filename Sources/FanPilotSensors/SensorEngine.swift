@@ -59,6 +59,14 @@ public final class SensorEngine: @unchecked Sendable {
     private var plan = SensorPlan(sensors: [], catalogModel: nil)
     private var prepared = false
     private var sessionMax: [String: Double] = [:]
+    /// Last valid value of each sensor and when it was read, for `missingHoldSeconds`.
+    private var lastValid: [String: (value: Double, at: Date)] = [:]
+
+    /// A sensor with no reading at all keeps showing its last valid value for this long before it
+    /// turns N/A. Apple Silicon parks idle CPU clusters (the M4 Pro swaps its two P-clusters about
+    /// every second), and a parked core's key has no live value. Out-of-range values are never held:
+    /// a hot invalid reading must stay visible to the failsafe.
+    public static let missingHoldSeconds: TimeInterval = 10
     private var sequence = 0
     private var lastError: String?
     private var policy: PollingPolicy
@@ -214,15 +222,22 @@ public final class SensorEngine: @unchecked Sendable {
             case .smc: raw = smcValueCache[sensor.key]
             case .hid: raw = hidValues[sensor.key]
             }
-            guard let raw else {
-                readings.append(.unavailable(sensor))
+            guard let raw, !raw.isNaN else {
+                if let held = lastValid[sensor.id], now.timeIntervalSince(held.at) <= Self.missingHoldSeconds {
+                    readings.append(SensorReading(sensor: sensor, value: held.value, valid: true))
+                } else {
+                    readings.append(.unavailable(sensor))
+                }
                 continue
             }
             // `value` keeps the raw number even when invalid so out-of-range hot readings stay
             // visible to the failsafe; `valid` is what display code must check.
             let valid = Constants.isValidTemperature(raw)
             readings.append(SensorReading(sensor: sensor, value: raw, valid: valid))
-            if valid { sessionMax[sensor.id] = max(sessionMax[sensor.id] ?? -.infinity, raw) }
+            if valid {
+                sessionMax[sensor.id] = max(sessionMax[sensor.id] ?? -.infinity, raw)
+                lastValid[sensor.id] = (raw, now)
+            }
         }
 
         if otherDue {
