@@ -406,6 +406,19 @@ final class HotSetReaderTests: XCTestCase {
         XCTAssertEqual(reader.read().maxTempC ?? 0, 40, accuracy: 0.001, "40.0 counts at full weight")
     }
 
+    func testTheFilteredReferenceIsReJudgedOnEveryRead() {
+        // At discovery every key sat on the grid (a parked cluster, say): no shift then...
+        let smc = InMemorySMC()
+        smc.setFloat("Tp01", 60, attributes: 0x85)
+        smc.setFloat("TCMz", 99.5, attributes: 0x85)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        reader.refresh()
+        XCTAssertEqual(reader.read().maxTempC ?? 0, 99.5, accuracy: 0.001)
+        // ...but once a filtered reading shows up, the raw hotspot counts 20 C lower.
+        smc.setFloat("Tp01", 61.37, attributes: 0x85)
+        XCTAssertEqual(reader.read().maxTempC ?? 0, 79.5, accuracy: 0.001)
+    }
+
     func testAllOnGridMacKeepsThePlainTrigger() {
         // smcWithSensors() holds only whole numbers: no filtered reference, so no offset anywhere.
         let smc = smcWithSensors()
@@ -475,6 +488,34 @@ final class HotSetReaderTests: XCTestCase {
         XCTAssertNotNil(reading.maxTempC)
         XCTAssertGreaterThanOrEqual(reading.maxTempC ?? 0, 51, "at least the CPU core sensor is in the hot set")
         XCTAssertLessThan(reading.maxTempC ?? 0, 94, "battery, palm rest, SSD, airflow and wireless are not")
+    }
+
+    private func m5Provider(_ smc: SMCClient) -> SensorsHotSetProvider {
+        SensorsHotSetProvider(smc: smc, hardware: HardwareInfo(model: "Mac17,8", isAppleSilicon: true,
+                                                               perfLevels: [PerfLevel(name: "Super", physicalCPUs: 6),
+                                                                            PerfLevel(name: "Performance", physicalCPUs: 12)]))
+    }
+
+    func testSensorsBackedProviderIgnoresHeldValues() {
+        // The sensor stack keeps showing a vanished sensor's last value for a few seconds. To the
+        // failsafe that value is missing: with nothing live left, the provider is blind.
+        let smc = smcWithSensors()
+        let provider = m5Provider(smc)
+        provider.refresh()
+        XCTAssertNotNil(provider.read().maxTempC)
+        for key in ["Tp04", "Tm04", "Tg08", "TCMb", "TVD0"] { smc.remove(FourCC(key)!) }
+        let reading = provider.read()
+        XCTAssertNil(reading.maxTempC, "held values must not keep the failsafe from seeing that it is blind")
+        XCTAssertEqual(reading.sensorCount, 0)
+    }
+
+    func testSensorsBackedProviderShiftsRawHotspotsLikeTheKeyScan() {
+        let smc = smcWithSensors()
+        smc.setFloat("Tg08", 49.37, attributes: 0x85)     // filtered reference
+        let provider = m5Provider(smc)
+        provider.refresh()
+        smc.setFloat("Tp04", 106.5, attributes: 0x85)     // raw hotspot on the 1/64 C grid
+        XCTAssertEqual(provider.read().maxTempC ?? 0, 86.5, accuracy: 0.001)
     }
 }
 

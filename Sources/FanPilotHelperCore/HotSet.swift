@@ -35,53 +35,36 @@ public protocol HotSetProvider: AnyObject {
 /// storage or wireless (docs/SPEC.md 3.4). It is kept independent of the full sensor catalog so a
 /// classification bug in the app-facing code can not disable the failsafe.
 public final class SMCHotSetReader: HotSetProvider {
-    /// Key-name prefixes of CPU, GPU and SoC sensors, across Apple Silicon generations and Intel.
-    /// `Tm` is memory on M1/M2 and CPU on M5; including it is harmless either way.
-    public static let hotPrefixes = ["Tp", "Te", "Tm", "Tg", "TC", "TG", "TVD", "TPD", "TRD", "TUD"]
+    /// Key-name prefixes of CPU, GPU and SoC sensors (shared with the app: `HotSetRules`).
+    public static let hotPrefixes = HotSetRules.smcKeyPrefixes
     /// Keys under a hot prefix that are not die temperatures (charger, power supply).
-    public static let excludedKeys: Set<String> = ["TCHP", "TPSP"]
+    public static let excludedKeys = HotSetRules.excludedSMCKeys
     /// HID product prefix of the real die sensors (`PMU tdie1` ... `PMU tdie14`).
     public static let hidDiePrefix = "PMU tdie"
     /// Anything at or above this is a garbage value, not a temperature.
-    public static let garbageCeilingC: Double = 400
+    public static let garbageCeilingC = HotSetRules.garbageCeilingC
     /// Keys read per prefix family. A Mac like the M5 Pro has 40 `Tm` and 42 `Tg` keys that track
     /// each other within a few degrees; reading every one each second costs about 30 ms for no gain,
     /// so large families are sampled evenly (first and last key always included).
     public static let maxKeysPerFamily = 12
-    /// Raw (unfiltered) hotspot readings run this much hotter than the filtered ones. On the M4 Pro
-    /// (`Mac16,8`) 43 keys (`TCMz`, `Tpx*`, `Tex*`, uncatalogued `Tp??`/`Te??`) report on a 1/64 C grid
-    /// and peak 19-20 C above the filtered keys; under Apple's own fan control during sustained GPU
-    /// load `TCMz` reached 111.5 C with the fans at 64 %. Unshifted, they would hold the failsafe on
-    /// at every heavy workload. Shifted, they still trip it, at trigger + 20 C.
-    ///
-    /// Judged per reading, not per key: `TCMz` is a maximum over raw and filtered keys and takes
-    /// whichever wins, so it is on the grid only while a raw hotspot leads.
-    public static let rawHotspotOffsetC: Double = 20
+    /// Raw (unfiltered) hotspot readings count this much lower when a filtered reference exists. On
+    /// the M4 Pro (`Mac16,8`) the raw keys (`TCMz`, `Tpx*`, `Tex*`, uncatalogued `Tp??`/`Te??`) read
+    /// 16-22 C above the filtered keys at light load but only 6-14 C above them under heavy load, so
+    /// the shift is generous when idle and conservative when it matters; the filtered keys (which
+    /// genuinely reach 100-108 C under combined CPU+GPU load) carry the failsafe there. The rule
+    /// lives in `HotSetRules` so the app's emergency and Target logic apply exactly the same one.
+    public static let rawHotspotOffsetC = HotSetRules.rawHotspotOffsetC
 
     private let smc: SMCClient
     private let includeHID: Bool
     private var keys: [FourCC] = []
-    private var shiftsRawReadings = false
 
-    /// True for a value on the 1/64 C grid of a raw digital thermal sensor. Filtered keys carry float
-    /// noise and land on the grid only by chance (about 1 in 2000).
-    static func isOnRawGrid(_ celsius: Double) -> Bool {
-        let steps = celsius * 64
-        return steps == steps.rounded()
-    }
+    /// True for a value on the 1/64 C grid of a raw digital thermal sensor.
+    static func isOnRawGrid(_ celsius: Double) -> Bool { HotSetRules.isOnRawGrid(celsius) }
 
     /// True for a usable `flt` reading on the raw grid. A parked core's exact 40.0 is not one.
     static func isRawReading(_ value: SMCValue, _ celsius: Double) -> Bool {
-        value.info.type == .flt && usableTemperature(celsius) != nil && celsius != 40 && isOnRawGrid(celsius)
-    }
-
-    /// Shifting needs a filtered reference: a Mac whose sensors all sit on the grid keeps the plain
-    /// trigger. Decided at discovery from one read of every key.
-    private func hasFilteredReadings() -> Bool {
-        keys.contains { key in
-            guard let value = try? smc.read(key), value.info.type == .flt, let number = value.numericValue else { return false }
-            return Self.usableTemperature(number) != nil && !Self.isOnRawGrid(number)
-        }
+        value.info.type == .flt && HotSetRules.isRawHotspot(celsius)
     }
 
     public init(smc: SMCClient, includeHID: Bool = true) {
@@ -90,16 +73,10 @@ public final class SMCHotSetReader: HotSetProvider {
     }
 
     /// True for an SMC key name in the hot set.
-    public static func isHotKey(_ name: String) -> Bool {
-        guard !excludedKeys.contains(name) else { return false }
-        return hotPrefixes.contains { name.hasPrefix($0) }
-    }
+    public static func isHotKey(_ name: String) -> Bool { HotSetRules.isHotSMCKey(name) }
 
     /// A reading as a usable temperature, or nil for sentinels (zero, 4.0, -9200) and garbage.
-    public static func usableTemperature(_ raw: Double) -> Double? {
-        guard raw.isFinite, raw >= Constants.minValidTempC, raw < garbageCeilingC else { return nil }
-        return raw
-    }
+    public static func usableTemperature(_ raw: Double) -> Double? { HotSetRules.usableTemperature(raw) }
 
     public var sensorKeys: [FourCC] { keys }
 
@@ -128,9 +105,8 @@ public final class SMCHotSetReader: HotSetProvider {
             HelperLog.error("hot-set discovery failed: \(error)")
         }
         keys = families.keys.sorted().flatMap { Self.sampled(families[$0] ?? [], limit: Self.maxKeysPerFamily) }
-        shiftsRawReadings = hasFilteredReadings()
         HelperLog.info("hot set: \(keys.count) of \(candidates) SMC sensors" + (includeHID ? " plus HID die sensors" : "")
-                       + (shiftsRawReadings ? ", raw hotspot readings count \(Int(Self.rawHotspotOffsetC)) C lower" : ""))
+                       + ", raw hotspot readings count \(Int(Self.rawHotspotOffsetC)) C lower while filtered readings exist")
     }
 
     public func read() -> HotSetReading {
@@ -147,8 +123,16 @@ public final class SMCHotSetReader: HotSetProvider {
             }
         }
 
+        // Every key is read on every pass anyway, so whether a filtered reference exists is decided
+        // from this very sample: it follows the machine instead of a snapshot taken at discovery
+        // (when a cluster may have been parked).
+        var samples: [(key: FourCC, value: SMCValue, number: Double)] = []
         for key in keys {
             guard let value = try? smc.read(key), let number = value.numericValue else { continue }
+            samples.append((key, value, number))
+        }
+        let shiftsRawReadings = HotSetRules.hasFilteredReading(samples.filter { $0.value.info.type == .flt }.map(\.number))
+        for (key, value, number) in samples {
             if shiftsRawReadings, Self.isRawReading(value, number) {
                 consider(number - Self.rawHotspotOffsetC, "\(key.string) (raw \(String(format: "%.1f", number)) C)")
             } else {

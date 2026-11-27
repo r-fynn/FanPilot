@@ -73,4 +73,23 @@ final class TemperatureInputsTests: XCTestCase {
         XCTAssertNil(temps.hotSetMax)
         XCTAssertEqual(temps.sensors, ["b": 40])
     }
+
+    func testHotSetFollowsTheHelpersRules() {
+        // Raw hotspot (on the 1/64 C grid) with a filtered reference: counts 20 C lower.
+        let shifted = TemperatureInputs(readings: [
+            reading("Tp01", .cpu, 84.13627), reading("Tp0X", .cpu, 106.828125),
+        ], sampledAt: 0)
+        XCTAssertEqual(shifted.hotSetMax ?? 0, 86.828125, accuracy: 1e-9)
+        XCTAssertEqual(shifted.highestCPU, 106.828125, "display aggregates show the real number")
+        // A held value is not a live temperature: it does not drive the emergency or Target.
+        var held = reading("Tp02", .cpu, 99.3)
+        held.held = true
+        let withHeld = TemperatureInputs(readings: [reading("Tp01", .cpu, 70.3), held], sampledAt: 0)
+        XCTAssertEqual(withHeld.hotSetMax ?? 0, 70.3, accuracy: 1e-9)
+        XCTAssertEqual(withHeld.highest ?? 0, 99.3, accuracy: 1e-9)
+        // Intel: the grid rule is off.
+        let intel = TemperatureInputs(readings: [reading("TC0P", .cpu, 61.3), reading("TC1C", .cpu, 90.5)],
+                                      sampledAt: 0, shiftRawHotspots: false)
+        XCTAssertEqual(intel.hotSetMax, 90.5)
+    }
 }

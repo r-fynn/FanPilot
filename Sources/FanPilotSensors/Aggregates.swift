@@ -23,10 +23,16 @@ public struct SensorAggregates: Equatable, Sendable {
     /// Hottest reading in the failsafe hot set, or nil if no hot-set sensor produced a usable
     /// number. Readings at or above the validity ceiling count here even though they are N/A for
     /// display: a runaway value must push the fans up, never be ignored (SPEC 2.4 #4).
+    ///
+    /// Same semantics as the helper's failsafe, so the app's emergency bypass and Target mode never
+    /// react to something the helper would not: raw hotspot readings count
+    /// `HotSetRules.rawHotspotOffsetC` lower while a filtered reading exists, and held (stale)
+    /// readings do not count at all.
     public var hotSetMax: Double?
     public var hotSetMaxSensorID: String?
-    /// Number of hot-set sensors with a VALID reading. Zero means "blind": the helper must not keep
-    /// fans in manual mode without being able to see temperatures (SPEC 4.5 #6).
+    /// Number of hot-set sensors with a live VALID reading (held values excluded). Zero means
+    /// "blind": the helper must not keep fans in manual mode without being able to see temperatures
+    /// (SPEC 4.5 #6).
     public var hotSetValidCount: Int
 
     public init(computerAverage: Double? = nil, highest: Double? = nil, highestSensorID: String? = nil,
@@ -44,7 +50,9 @@ public struct SensorAggregates: Equatable, Sendable {
     }
 
     /// Computes all aggregates from one pass of readings.
-    public static func compute(from readings: [SensorReading]) -> SensorAggregates {
+    /// - Parameter shiftRawHotspots: apply the raw-hotspot rule to the hot set. True on Apple
+    ///   Silicon (`flt` keys); Intel's `sp78` keys sit on a 1/256 C grid and must not be judged by it.
+    public static func compute(from readings: [SensorReading], shiftRawHotspots: Bool = true) -> SensorAggregates {
         var result = SensorAggregates()
 
         let curated = readings.filter { $0.valid && $0.sensor.area != .other }
@@ -68,16 +76,27 @@ public struct SensorAggregates: Equatable, Sendable {
             }
         }
 
-        for reading in readings where HotSet.contains(reading.sensor) {
+        let hot = readings.filter { HotSet.contains($0.sensor) && !$0.held }
+        let shift = shiftRawHotspots
+            && HotSetRules.hasFilteredReading(hot.filter { $0.valid && followsRawRule($0) }.map { $0.value })
+        for reading in hot {
             let usable = reading.valid || (reading.value.isFinite && reading.value >= Constants.maxValidTempC)
             guard usable else { continue }
             if reading.valid { result.hotSetValidCount += 1 }
-            if result.hotSetMax == nil || reading.value > result.hotSetMax! {
-                result.hotSetMax = reading.value
+            let value = followsRawRule(reading)
+                ? HotSetRules.effectiveTemperature(reading.value, shiftRaw: shift) : reading.value
+            if result.hotSetMax == nil || value > result.hotSetMax! {
+                result.hotSetMax = value
                 result.hotSetMaxSensorID = reading.sensor.id
             }
         }
         return result
+    }
+
+    /// The readings the helper's prefix scan judges by the raw-hotspot rule: SMC keys of its hot
+    /// families. HID die sensors and the other "Other" rails are taken as they are, as the helper does.
+    static func followsRawRule(_ reading: SensorReading) -> Bool {
+        reading.sensor.source == .smc && HotSetRules.isHotSMCKey(reading.sensor.key)
     }
 
     /// The value a selector refers to, or nil when it has no valid input. `.sensor` needs the

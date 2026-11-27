@@ -46,18 +46,19 @@ final class SensorEngineTests: XCTestCase {
         let smc = Fixtures.m5ProSMC()
         let engine = Fixtures.engine(smc: smc)
         let t0 = Date()
-        _ = engine.refresh(now: t0)
+        _ = engine.refresh(now: t0, uptime: 0)
         Fixtures.setTemp(smc, "Tm0G", 131)
         Fixtures.setTemp(smc, "Tp0G", 0)
-        let snapshot = engine.refresh(now: t0.addingTimeInterval(1))
+        let snapshot = engine.refresh(now: t0.addingTimeInterval(1), uptime: 1)
 
         let hot = snapshot.reading(id: "smc:Tm0G")
         XCTAssertEqual(hot?.valid, false, "a hot reading is never covered by an old value")
         XCTAssertEqual(hot?.value, 131)
         XCTAssertEqual(snapshot.reading(id: "smc:Tp0G")?.valid, true, "a too-cold reading holds the last value briefly")
-        let later = engine.refresh(now: t0.addingTimeInterval(SensorEngine.missingHoldSeconds + 2))
+        let later = engine.refresh(now: t0.addingTimeInterval(SensorEngine.missingHoldSeconds + 2), uptime: SensorEngine.missingHoldSeconds + 2)
         XCTAssertEqual(later.reading(id: "smc:Tp0G")?.valid, false)
-        XCTAssertEqual(snapshot.aggregates.hotSetMax, 131)
+        XCTAssertEqual(snapshot.aggregates.hotSetMax, 111,
+                       "131.0 is on the raw grid and filtered readings exist: it counts 20 C lower, still past the failsafe")
         XCTAssertLessThan(snapshot.aggregates.highestCPU ?? 999, 100, "display aggregates ignore N/A readings")
         XCTAssertLessThan(snapshot.sessionMax["smc:Tm0G"] ?? 0, 100, "an invalid reading never raises the session max")
     }
@@ -66,11 +67,11 @@ final class SensorEngineTests: XCTestCase {
         let smc = Fixtures.m5ProSMC()
         let engine = Fixtures.engine(smc: smc)
         let t0 = Date()
-        let before = engine.refresh(now: t0).readings.count
+        let before = engine.refresh(now: t0, uptime: 0).readings.count
         smc.remove("TB1T")
-        let held = engine.refresh(now: t0.addingTimeInterval(5))
+        let held = engine.refresh(now: t0.addingTimeInterval(5), uptime: 5)
         XCTAssertEqual(held.reading(id: "smc:TB1T")?.valid, true, "the last value is held for a short while")
-        let snapshot = engine.refresh(now: t0.addingTimeInterval(SensorEngine.missingHoldSeconds + 1))
+        let snapshot = engine.refresh(now: t0.addingTimeInterval(SensorEngine.missingHoldSeconds + 1), uptime: SensorEngine.missingHoldSeconds + 1)
         XCTAssertEqual(snapshot.readings.count, before)
         XCTAssertEqual(snapshot.reading(id: "smc:TB1T")?.valid, false)
     }
@@ -80,15 +81,15 @@ final class SensorEngineTests: XCTestCase {
         let engine = Fixtures.engine(smc: smc)
         let t0 = Date()
         Fixtures.setTemp(smc, "Tp04", 71.3)
-        XCTAssertEqual(engine.refresh(now: t0).reading(id: "smc:Tp04")?.value ?? 0, 71.3, accuracy: 0.01)
+        XCTAssertEqual(engine.refresh(now: t0, uptime: 0).reading(id: "smc:Tp04")?.value ?? 0, 71.3, accuracy: 0.01)
         Fixtures.setTemp(smc, "Tp04", 40)                // parked
-        let held = engine.refresh(now: t0.addingTimeInterval(3)).reading(id: "smc:Tp04")
+        let held = engine.refresh(now: t0.addingTimeInterval(3), uptime: 3).reading(id: "smc:Tp04")
         XCTAssertEqual(held?.valid, true)
         XCTAssertEqual(held?.value ?? 0, 71.3, accuracy: 0.01)
-        XCTAssertEqual(engine.refresh(now: t0.addingTimeInterval(12)).reading(id: "smc:Tp04")?.valid, false,
+        XCTAssertEqual(engine.refresh(now: t0.addingTimeInterval(12), uptime: 12).reading(id: "smc:Tp04")?.valid, false,
                        "parked longer than the hold: N/A")
         Fixtures.setTemp(smc, "Tp04", 131)               // out of range: never covered by an old value
-        let hot = engine.refresh(now: t0.addingTimeInterval(13)).reading(id: "smc:Tp04")
+        let hot = engine.refresh(now: t0.addingTimeInterval(13), uptime: 13).reading(id: "smc:Tp04")
         XCTAssertEqual(hot?.valid, false)
         XCTAssertEqual(hot?.value, 131)
     }
@@ -191,13 +192,13 @@ final class SensorEngineTests: XCTestCase {
         _ = engine.refresh(now: t0)
 
         smc.resetCounts()
-        Fixtures.setTemp(backing, "TVD0", 91)
+        Fixtures.setTemp(backing, "TVD0", 91.3)             // off the raw grid: a filtered reading
         let snapshot = engine.refresh(now: t0.addingTimeInterval(2))
         XCTAssertEqual(smc.reads(of: "TVD0"), 1)
         XCTAssertEqual(smc.reads(of: "TCMb"), 1)
         XCTAssertEqual(smc.reads(of: "TPD0"), 1)
         XCTAssertEqual(smc.reads(of: "Ta00"), 0)
-        XCTAssertEqual(snapshot.aggregates.hotSetMax ?? 0, 91, accuracy: 0.001, "the hottest Other sensor stays live for the failsafe")
+        XCTAssertEqual(snapshot.aggregates.hotSetMax ?? 0, 91.3, accuracy: 0.001, "the hottest Other sensor stays live for the failsafe")
         XCTAssertEqual(snapshot.aggregates.hotSetMaxSensorID, "smc:TVD0")
     }
 
