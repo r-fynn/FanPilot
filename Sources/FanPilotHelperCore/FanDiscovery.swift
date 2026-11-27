@@ -238,6 +238,16 @@ public enum FanKeyReader {
     }
 
     /// The fan's current mode: the mode byte, or 0/1 from the `FS! ` bit. Nil if unreadable.
+    /// Mode byte macOS uses on Apple Silicon when it has stopped a fan at idle (measured on an M4 Pro).
+    public static let idleStopMode: UInt8 = 3
+
+    /// True when the fan is under macOS's control: auto (0) or its idle stop (3). Only manual (1) is
+    /// a takeover's doing and needs undoing. An unreadable mode is not assumed to be either.
+    public static func isSystemControlled(_ mode: UInt8?) -> Bool {
+        guard let mode else { return false }
+        return mode != 1
+    }
+
     public static func mode(smc: SMCClient, fan: FanInfo) -> UInt8? {
         switch fan.backend {
         case .appleSiliconMd(let key):

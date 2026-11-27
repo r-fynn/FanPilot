@@ -606,6 +606,29 @@ final class FanWriterTests: XCTestCase {
         XCTAssertEqual(smc.byte("F1md"), 0)
     }
 
+    /// macOS's idle fan-stop (mode 3) is the system's state: never taken over, never "released".
+    func testIdleStoppedFansAreLeftToMacOS() throws {
+        let smc = MockSMC.appleSilicon()
+        let (writer, _) = makeWriter(smc)
+        smc.setUInt8("F0md", 3, attributes: 0xd0)
+        XCTAssertThrowsError(try writer.takeover(fan: 0, rpm: 3000)) { error in
+            guard case FanWriterError.modeRejected = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertFalse(writer.isOwned(0))
+        XCTAssertTrue(smc.writes(to: "F0md").isEmpty, "nothing written while macOS has the fan stopped")
+        XCTAssertTrue(writer.releaseStaleState(reason: "startup").isEmpty, "mode 3 is not a stale manual fan")
+        XCTAssertTrue(smc.writes(to: "F0md").isEmpty)
+
+        // Once macOS spins it (mode 0) the takeover works as usual.
+        smc.setUInt8("F0md", 0, attributes: 0xd0)
+        XCTAssertNoThrow(try writer.takeover(fan: 0, rpm: 3000))
+        XCTAssertEqual(smc.byte("F0md"), 1)
+        // And a release that lands in macOS's idle stop counts as released.
+        smc.behavior = { key, bytes, _ in key == "F0md" && bytes == [0] ? .ignore : .apply }
+        smc.setUInt8("F0md", 3, attributes: 0xd0)
+        XCTAssertEqual(writer.release(fan: 0, reason: "test"), .released)
+    }
+
     func testReleaseAllContinuesAfterAFailure() throws {
         let smc = MockSMC.appleSilicon()
         let (writer, _) = makeWriter(smc)

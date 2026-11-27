@@ -89,7 +89,7 @@ public final class HardwareSelfTest {
         var currentRPM: Double?
         if let reading = try? FanKeyReader.reading(smc: smc, fan: info) {
             record("current", .info, "actual \(FanKeyReader.rpmText(reading.actualRPM)) RPM, target \(FanKeyReader.rpmText(reading.targetRPM)), \(CLISupport.modeText(reading.mode))")
-            if reading.mode != 0 {
+            if reading.mode == 1 {
                 return finish(false, "the fan is already in \(CLISupport.modeText(reading.mode)); another tool or a previous run controls it. Run 'fanpilotctl auto all' first", step: "precondition")
             }
             currentRPM = reading.actualRPM
@@ -123,7 +123,7 @@ public final class HardwareSelfTest {
         // Whatever happened above, nothing may be left in manual mode.
         writer.releaseAll(reason: "selftest cleanup")
         _ = writer.forceRelease(fan: info.index, reason: "selftest cleanup")
-        if let mode = FanKeyReader.mode(smc: smc, fan: info), mode != 0 {
+        if let mode = FanKeyReader.mode(smc: smc, fan: info), mode == 1 {
             record("cleanup", .fail, "the fan is STILL in mode \(mode). Run 'sudo fanpilotctl auto all' now")
             return Report(steps: steps, passed: false, verdict: "FAIL: the fan could not be returned to auto")
         }
@@ -222,16 +222,16 @@ public final class HardwareSelfTest {
         output("== (d) release ==")
         let outcome = writer.release(fan: info.index, reason: "selftest step d")
         let afterRelease = FanKeyReader.mode(smc: smc, fan: info)
-        guard outcome == .released, afterRelease == 0 else {
+        guard outcome == .released, FanKeyReader.isSystemControlled(afterRelease) else {
             return finish(false, "release did not return the fan to auto (mode \(afterRelease.map(String.init) ?? "unreadable"))", step: "release")
         }
         record("mode after release", .pass, "reads 0 (auto)")
         sleep(settings.observeModeSeconds)
         let settled = FanKeyReader.mode(smc: smc, fan: info)
-        record("mode \(settings.observeModeSeconds) s later", settled == 0 ? .pass : .fail, "reads \(settled.map(String.init) ?? "unreadable")")
+        record("mode \(settings.observeModeSeconds) s later", FanKeyReader.isSystemControlled(settled) ? .pass : .fail, "reads \(settled.map(String.init) ?? "unreadable")")
         let tail = (try? FanKeyReader.readRPM(smc: smc, fan: info.index, suffix: .actual)) ?? -1
         record("actual speed afterwards", .info, "\(Int(tail)) RPM (the system takes over from here)")
-        guard settled == 0 else {
+        guard FanKeyReader.isSystemControlled(settled) else {
             return finish(false, "the OS put the fan back into manual mode after the release", step: "release")
         }
         return finish(true, "PASS: manual mode holds, the fan follows the target, and release returns it to the system", step: "verdict")

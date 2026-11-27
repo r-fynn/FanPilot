@@ -289,13 +289,13 @@ public final class FanWriter {
         // already reads as auto (a takeover whose mode write never stuck) there is nothing to undo,
         // and hammering a key that refuses writes would only leave a release "pending" forever.
         let result: String?
-        if FanKeyReader.mode(smc: smc, fan: info) == 0 {
+        if FanKeyReader.isSystemControlled(FanKeyReader.mode(smc: smc, fan: info)) {
             result = nil
         } else {
             result = retrying(attempts ?? retry.releaseAttempts, backoff: retry.releaseBackoff) { _ in
                 try self.writeMode(info, manual: false)
                 let mode = FanKeyReader.mode(smc: self.smc, fan: info)
-                return mode == 0 ? nil : "mode reads \(mode.map(String.init) ?? "unreadable") after writing auto"
+                return FanKeyReader.isSystemControlled(mode) ? nil : "mode reads \(mode.map(String.init) ?? "unreadable") after writing auto"
             }
         }
         if let failure = result {
@@ -373,7 +373,7 @@ public final class FanWriter {
     public func forceRelease(fan index: Int, reason: String) -> ReleaseOutcome? {
         if owned[index] != nil { return release(fan: index, reason: reason) }
         guard let info = recoveryInfo(for: index) else { return nil }
-        if FanKeyReader.mode(smc: smc, fan: info) == 0 { return nil }
+        if FanKeyReader.isSystemControlled(FanKeyReader.mode(smc: smc, fan: info)) { return nil }
         owned[index] = HardwareOwnership(fan: index)
         return release(fan: index, reason: reason)
     }
@@ -558,8 +558,15 @@ public final class FanWriter {
             if let tg = SMCKeys.fan(index, .target) {
                 record.originalTarget = try? smc.read(tg).bytes
             }
-            if let mode = record.originalMode, mode != 0 {
-                HelperLog.warning("fan \(index) was already in mode \(mode) before takeover (another tool?)")
+            if record.originalMode == FanKeyReader.idleStopMode {
+                // macOS has stopped this fan at idle. Measured on an M4 Pro: writing manual mode in
+                // this state races the firmware (0x82 refusals), and once it left fan 1 in manual at
+                // target 0 with FBAD latched. Leave it to macOS; it spins the fan up (mode 0) as the
+                // machine warms, and the next attempt then succeeds.
+                throw FanWriterError.modeRejected(fan: index, detail: "macOS has stopped this fan at idle (mode 3); retry once it spins")
+            }
+            if let mode = record.originalMode, mode == 1 {
+                HelperLog.warning("fan \(index) was already in manual mode before takeover (another tool?)")
             }
             owned[index] = record
         } else if FanKeyReader.mode(smc: smc, fan: info) == 1 {
