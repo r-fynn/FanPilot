@@ -529,7 +529,7 @@ final class FailsafeTestModeTests: XCTestCase {
     }
 
     func testEngineTestModeTripsEarlyAndOnlyEarlier() {
-        let h = EngineHarness(hot: StubHotSet(61), config: HelperConfig(allowedUIDs: [501], failsafeTempC: 95), start: false)
+        let h = EngineHarness(hot: StubHotSet(61), config: HelperConfig(allowedUIDs: [501], failsafeTempC: 95, guardEnabled: false), start: false)
         XCTAssertEqual(h.engine.config.failsafeTempC, 95)
 
         let lowered = HelperEngine(smc: h.smc, hotSet: h.hot, config: HelperConfig(allowedUIDs: [501], failsafeTempC: 95),

@@ -320,7 +320,7 @@ final class EngineWatchdogTests: XCTestCase {
     }
 
     private func longLeases() -> HelperConfig {
-        HelperConfig(allowedUIDs: [501], failsafeTempC: 95, leaseMaxSeconds: 3600)
+        HelperConfig(allowedUIDs: [501], failsafeTempC: 95, leaseMaxSeconds: 3600, guardEnabled: false)
     }
 
     /// Both fans held, then `auto all` with fan 1's mode key refusing auto (0x82).

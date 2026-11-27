@@ -273,6 +273,19 @@ final class SleepRecorder: @unchecked Sendable {
 }
 
 /// An engine on a mock SMC with a fake clock and no real sleeping.
+extension HelperConfig {
+    /// The default test config: the guard is off, so every pre-guard test keeps today's semantics.
+    static let unguarded = HelperConfig(allowedUIDs: [501], failsafeTempC: 95, leaseMaxSeconds: 30, guardEnabled: false)
+
+    /// The default test config with the guard on (production defaults unless overridden).
+    static func guarded(holdAboveC: Double = 70, releaseBelowC: Double = 60, coolSeconds: Double = 120,
+                        maxSeconds: Double = 43200) -> HelperConfig {
+        HelperConfig(allowedUIDs: [501], failsafeTempC: 95, leaseMaxSeconds: 30, guardEnabled: true,
+                     guardHoldAboveC: holdAboveC, guardReleaseBelowC: releaseBelowC,
+                     guardCoolSeconds: coolSeconds, guardMaxSeconds: maxSeconds)
+    }
+}
+
 final class EngineHarness {
     let smc: MockSMC
     let hot: StubHotSet
@@ -283,7 +296,7 @@ final class EngineHarness {
 
     init(smc: MockSMC = .appleSilicon(),
          hot: StubHotSet = StubHotSet(45),
-         config: HelperConfig = HelperConfig(allowedUIDs: [501], failsafeTempC: 95, leaseMaxSeconds: 30),
+         config: HelperConfig = .unguarded,
          model: String? = nil,
          start: Bool = true) {
         self.smc = smc

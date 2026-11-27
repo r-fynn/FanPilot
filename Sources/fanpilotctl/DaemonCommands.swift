@@ -38,9 +38,12 @@ enum DaemonCommands {
             print(CLISupport.row([
                 "\(fan.index)", name, CLISupport.rpmText(fan.minRPM), CLISupport.rpmText(fan.maxRPM),
                 CLISupport.rpmText(fan.actualRPM), CLISupport.rpmText(fan.targetRPM), CLISupport.modeText(fan.mode),
-                fan.releasePending == true ? "pending" : (fan.owned ? "yes" : "no"),
+                fan.releasePending == true ? "pending" : (fan.guardHold == true ? "guard" : (fan.owned ? "yes" : "no")),
                 fan.owned && fan.releasePending != true ? String(format: "%.0f s", fan.leaseRemainS) : "-",
             ], widths: widths))
+        }
+        for fan in status.fans where fan.guardHold == true {
+            print("fan \(fan.index): guard hold (controller gone while warm); `fanpilotctl auto` releases it")
         }
         // A pending release is a fan the helper cannot hand back; a fault is the watchdog's finding.
         for fan in status.fans where fan.releasePending == true || fan.fault != nil || fan.fbad == true {
@@ -140,7 +143,7 @@ enum DaemonCommands {
             CLI.fail("lost control of fan(s) \(lost): another client took them, the system overrode them, or the failsafe tripped")
             return ExitCode.failure
         case .connectionLost:
-            CLI.fail("lost the connection to the helper; it returns the fans to automatic control by itself")
+            CLI.fail("lost the connection to the helper; the helper keeps the fans at maximum while warm, then returns them to automatic control")
             return ExitCode.failure
         }
     }

@@ -354,7 +354,7 @@ final class DaemonClientTests: XCTestCase {
     }
 
     private func serve() throws -> (EngineHarness, String) {
-        let h = EngineHarness(config: HelperConfig(allowedUIDs: [501], leaseMaxSeconds: 120))
+        let h = EngineHarness(config: HelperConfig(allowedUIDs: [501], leaseMaxSeconds: 120, guardEnabled: false))
         let path = "/tmp/fp-test-\(UUID().uuidString.prefix(8)).sock"
         let server = HelperServer(engine: h.engine, authorizer: AllowAllPeerAuthorizer(), socketPath: path)
         try server.start()

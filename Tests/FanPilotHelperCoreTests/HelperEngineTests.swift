@@ -18,7 +18,7 @@ final class HelperEngineTests: XCTestCase {
 
     /// Default config with a long lease cap so tests control expiry through `ttl`.
     private func longLeases(failsafe: Double = 95) -> HelperConfig {
-        HelperConfig(allowedUIDs: [501], failsafeTempC: failsafe, leaseMaxSeconds: 120)
+        HelperConfig(allowedUIDs: [501], failsafeTempC: failsafe, leaseMaxSeconds: 120, guardEnabled: false)
     }
 
     // MARK: Handshake
@@ -194,7 +194,7 @@ final class HelperEngineTests: XCTestCase {
     }
 
     func testLeaseIsCappedByTheConfiguredMaximum() {
-        let h = EngineHarness(config: HelperConfig(allowedUIDs: [501], leaseMaxSeconds: 20))
+        let h = EngineHarness(config: HelperConfig(allowedUIDs: [501], leaseMaxSeconds: 20, guardEnabled: false))
         h.connect()
         h.send(.set(fan: 0, rpm: 3000, ttl: 3600))
         XCTAssertEqual(h.send(.status).reply.statusReply?.fans[0].leaseRemainS, 20)
@@ -938,7 +938,7 @@ final class HelperEngineTests: XCTestCase {
     }
 
     func testTheFailsafeTemperatureCanNeverBeRaisedAboveOneHundred() {
-        let h = EngineHarness(config: HelperConfig(allowedUIDs: [501], failsafeTempC: 250))
+        let h = EngineHarness(config: HelperConfig(allowedUIDs: [501], failsafeTempC: 250, guardEnabled: false))
         h.connect()
         guard case .hello(let hello) = h.send(.hello(proto: 1, client: "t")).reply.body else { return XCTFail() }
         XCTAssertEqual(hello.failsafeTempC, 100)

@@ -22,6 +22,9 @@ public final class HelperEngine {
         public var owner: Int?
         public var clientRPM: Double?
         public var leaseExpiry: TimeInterval?
+        /// True while the helper itself keeps the fan at maximum because its client went away while
+        /// the machine was warm (docs/SPEC.md 4.5 #14).
+        public var guardHold: Bool
     }
 
     /// Seconds between samples while clients are connected but no fan is held.
@@ -43,6 +46,8 @@ public final class HelperEngine {
         var clientRPM: Double?
         var leaseExpiry: TimeInterval?
         var since: TimeInterval
+        /// Non-nil marks a guard hold: the client is gone, the helper keeps the fan at maximum while warm.
+        var guardSince: TimeInterval?
     }
 
     private struct ConnectionState {
@@ -83,6 +88,8 @@ public final class HelperEngine {
     private var rediscoveryDue: TimeInterval?
     private var rediscoveryAttempts = 0
     private var lastHoldSummaryAt: TimeInterval?
+    /// When the hot set first dropped below `guardReleaseBelowC` (nil: warm, or no guard hold).
+    private var guardCoolSince: TimeInterval?
 
     /// - Parameters:
     ///   - failsafeTestC: lowers the failsafe trigger below the usual 85 C floor (never above the
@@ -149,6 +156,7 @@ public final class HelperEngine {
         writer.resetFtstIfDue(now: clock(), force: true)
         failsafe.reset()
         writer.emergency = false
+        guardCoolSince = nil
     }
 
     /// `kIOMessageSystemHasPoweredOn`: undo anything the firmware left in manual mode right away
@@ -224,7 +232,8 @@ public final class HelperEngine {
     public var holdList: [HoldInfo] {
         holds.keys.sorted().map { fan in
             let hold = holds[fan]!
-            return HoldInfo(fan: fan, owner: hold.owner, clientRPM: hold.clientRPM, leaseExpiry: hold.leaseExpiry)
+            return HoldInfo(fan: fan, owner: hold.owner, clientRPM: hold.clientRPM, leaseExpiry: hold.leaseExpiry,
+                           guardHold: hold.guardSince != nil)
         }
     }
 
@@ -250,7 +259,7 @@ public final class HelperEngine {
     /// The socket closed (EOF or error): everything this connection controlled goes back to auto.
     public func connectionClosed(_ id: Int) {
         connections[id] = nil
-        releaseHolds(ownedBy: id, reason: "client disconnected")
+        releaseHolds(ownedBy: id, reason: "client disconnected", involuntary: true)
         // With nobody left to protect or to answer, a half-confirmed hot sample is just history: the
         // next client's first sample must not be paired with it, however long the pause.
         if connections.isEmpty, holds.isEmpty { failsafe.forgetPendingConfirmation() }
@@ -340,7 +349,7 @@ public final class HelperEngine {
             return Performed(body: .heartbeat(owned: owned))
 
         case .bye:
-            releaseHolds(ownedBy: connection, reason: "client said bye")
+            releaseHolds(ownedBy: connection, reason: "client said bye", involuntary: false)
             return Performed(body: .bye, close: true)
         }
     }
@@ -401,10 +410,14 @@ public final class HelperEngine {
         if let previous, let oldOwner = previous.owner, oldOwner != connection {
             HelperLog.info("fan \(fan): control moves from connection \(oldOwner) to \(connection)")
         }
+        if previous?.guardSince != nil {
+            HelperLog.info("fan \(fan): connection \(connection) takes over from the guard")
+        }
         holds[fan] = Hold(owner: connection,
                           clientRPM: write.applied,
                           leaseExpiry: now + effectiveTTL(ttl),
-                          since: previous?.since ?? now)
+                          since: previous?.since ?? now,
+                          guardSince: nil)
         return SetReply(applied: write.applied, clamped: write.clamped)
     }
 
@@ -455,6 +468,7 @@ public final class HelperEngine {
                 holds[fan]?.owner = nil
                 holds[fan]?.clientRPM = nil
                 holds[fan]?.leaseExpiry = nil
+                holds[fan]?.guardSince = nil      // an explicit release; the failsafe alone holds it now
                 heldByFailsafe = true
                 continue
             }
@@ -510,6 +524,7 @@ public final class HelperEngine {
             status.releasePending = pending
             status.fault = writer.fault(of: info.index)?.rawValue
             status.fbad = writer.fbadFlag(fan: info.index)
+            status.guardHold = hold?.guardSince != nil ? true : nil
             fans.append(status)
         }
         var dict: Int?
@@ -540,15 +555,12 @@ public final class HelperEngine {
             guard let hold = holds[fan], let expiry = hold.leaseExpiry, now >= expiry else { continue }
             if failsafe.isHot {
                 HelperLog.info("fan \(fan): client lease expired during failsafe; failsafe keeps the fan")
-                holds[fan]?.owner = nil
-                holds[fan]?.clientRPM = nil
-                holds[fan]?.leaseExpiry = nil
-            } else {
-                HelperLog.warning("fan \(fan): lease expired, returning to auto")
-                holds[fan] = nil
-                writer.release(fan: fan, reason: "lease expired")
             }
+            guardOrRelease(fan: fan, now: now, reason: "lease expired")
         }
+
+        // 2b. Guard holds: keep them while the machine is warm, release them once it has cooled.
+        guardStep(now: now)
 
         // 3. Reassertion with anti-fight. In failsafe the point is to hold maximum, so never give up.
         let outcomes = writer.reassertAll(now: now, allowOverrideRelease: !failsafe.isHot)
@@ -601,7 +613,7 @@ public final class HelperEngine {
         lastHoldSummaryAt = now
         let parts = holds.keys.sorted().map { fan -> String in
             let rpm = writer.ownership(of: fan)?.appliedRPM.map { "\(Int($0)) RPM" } ?? "no target"
-            let who = holds[fan]?.owner.map { "connection \($0)" } ?? "failsafe"
+            let who = holds[fan]?.owner.map { "connection \($0)" } ?? (holds[fan]?.guardSince != nil ? "guard" : "failsafe")
             return "fan \(fan) \(rpm) (\(who))"
         }
         HelperLog.info("holding: " + parts.joined(separator: ", "))
@@ -705,24 +717,121 @@ public final class HelperEngine {
             guard let hold = holds[fan] else { continue }
             if hold.owner != nil {
                 holds[fan]?.clientRPM = nil      // stale: the next `set` provides a fresh one
+            } else if config.guardEnabled {
+                // Releasing at 93 C hands the fans to macOS at minimum speed and the failsafe trips
+                // again; the guard keeps them until the hot set has really cooled.
+                if hold.guardSince == nil { holds[fan]?.guardSince = now }
             } else {
                 holds[fan] = nil
                 writer.release(fan: fan, reason: "failsafe cleared")
             }
         }
+        guardCoolSince = nil
     }
 
     // MARK: - Release helpers
 
-    private func releaseHolds(ownedBy connection: Int, reason: String) {
+    /// - Parameter involuntary: the connection died (socket closed without `bye`); the guard may then
+    ///   keep the fans at maximum. An explicit `bye` is always a plain release.
+    private func releaseHolds(ownedBy connection: Int, reason: String, involuntary: Bool) {
+        let now = clock()
         for fan in holds.keys.sorted() where holds[fan]?.owner == connection {
-            if failsafe.isHot {
+            if involuntary {
+                guardOrRelease(fan: fan, now: now, reason: reason)
+            } else if failsafe.isHot {
                 holds[fan]?.owner = nil
                 holds[fan]?.clientRPM = nil
                 holds[fan]?.leaseExpiry = nil
             } else {
                 holds[fan] = nil
                 writer.release(fan: fan, reason: reason)
+            }
+        }
+    }
+
+    // MARK: - Guard (docs/SPEC.md 4.5 #14)
+
+    /// The fan is in manual mode right now. The guard only ever retargets such a fan: writing the
+    /// target of an owned fan whose mode macOS has changed would re-engage manual mode over it, and
+    /// over an idle-stopped (mode 3) fan that is the 2026-11-27 incident.
+    private func isManual(_ info: FanInfo) -> Bool {
+        FanKeyReader.mode(smc: smc, fan: info) == 1
+    }
+
+    /// A client-held fan lost its client involuntarily (socket closed without `bye`, or lease expired).
+    /// Keeps it at maximum as a guard hold when the machine is warm, otherwise releases it as before.
+    /// Never starts a takeover: it only retargets a fan the helper already owns in manual mode.
+    private func guardOrRelease(fan: Int, now: TimeInterval, reason: String) {
+        // 1. Failsafe hot: the failsafe keeps the fan; remember that the guard may continue afterwards.
+        func keepForFailsafe() {
+            holds[fan]?.owner = nil
+            holds[fan]?.clientRPM = nil
+            holds[fan]?.leaseExpiry = nil
+            holds[fan]?.guardSince = config.guardEnabled ? now : nil
+        }
+        if failsafe.isHot {
+            keepForFailsafe()
+            return
+        }
+        // 2. A fresh hot-set reading (the sample may itself change the failsafe state).
+        if lastHotSampleAt.map({ now - $0 > 1.5 }) ?? true { sampleHotSet(now: now) }
+        if failsafe.isHot {
+            if holds[fan] != nil { keepForFailsafe() }
+            return
+        }
+        guard let previous = holds[fan] else { return }   // blind released everything
+
+        // 3. Every condition must hold.
+        if config.guardEnabled, !shuttingDown, failsafe.state == .normal,
+           let temp = lastHotReading?.maxTempC, temp >= config.guardHoldAboveC,
+           writer.isOwned(fan), writer.ownership(of: fan)?.releasePending != true,
+           let info = topology.fan(fan), info.backend.canControl, isManual(info) {
+            // 4. Retarget the fan we already own to maximum and mark it as a guard hold.
+            do {
+                try writer.takeover(fan: fan, rpm: info.maxRPM)
+                holds[fan] = Hold(owner: nil, clientRPM: nil, leaseExpiry: nil, since: previous.since, guardSince: now)
+                HelperLog.warning("fan \(fan): \(reason) at \(String(format: "%.1f", temp)) C; guard holds it at maximum until the hot set stays below \(Int(config.guardReleaseBelowC)) C for \(Int(config.guardCoolSeconds)) s")
+            } catch {
+                recordError("guard could not hold fan \(fan) at maximum: \(error)")
+                holds[fan] = nil
+                writer.release(fan: fan, reason: "guard could not hold maximum: \(error)")
+            }
+            return
+        }
+        // 5. Today's behaviour.
+        if reason == "lease expired" { HelperLog.warning("fan \(fan): lease expired, returning to auto") }
+        holds[fan] = nil
+        writer.release(fan: fan, reason: reason)
+    }
+
+    /// Tick step: ends guard holds once the hot set has stayed cool (or the time limit passed) and
+    /// keeps the rest at maximum. Does nothing while the failsafe is hot: it holds maximum itself.
+    private func guardStep(now: TimeInterval) {
+        let guards = holds.keys.sorted().filter { holds[$0]?.guardSince != nil }
+        if guards.isEmpty {
+            guardCoolSince = nil
+            return
+        }
+        guard !failsafe.isHot else { return }
+        if let t = lastHotReading?.maxTempC, t < config.guardReleaseBelowC {
+            guardCoolSince = guardCoolSince ?? now
+        } else {
+            guardCoolSince = nil      // warm again, or no reading (the blind path owns that case)
+        }
+        let cooled = guardCoolSince.map { now - $0 >= config.guardCoolSeconds } ?? false
+        for fan in guards {
+            guard let since = holds[fan]?.guardSince else { continue }
+            if cooled || now - since >= config.guardMaxSeconds {
+                holds[fan] = nil
+                writer.release(fan: fan, reason: cooled ? "guard: cooled" : "guard: time limit")
+            } else if let info = topology.fan(fan), writer.isOwned(fan), isManual(info), !isHeldAtMaximum(info) {
+                // Only a fan we already own in manual mode is retargeted; anything else is left to the
+                // reassertion and ownership sweep below, which hand it back.
+                do { try writer.takeover(fan: fan, rpm: info.maxRPM) } catch {
+                    recordError("guard could not hold fan \(fan) at maximum: \(error)")
+                    holds[fan] = nil
+                    writer.release(fan: fan, reason: "guard could not hold maximum: \(error)")
+                }
             }
         }
     }
