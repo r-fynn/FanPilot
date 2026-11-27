@@ -558,6 +558,9 @@ public final class HelperEngine {
                 holds[fan] = nil
                 cooldownUntil[fan] = now + Self.overrideCooldownSeconds
                 recordError("os_override: the system reverted fan \(fan) \(corrections) times in \(Int(FanWriter.fightWindow)) s; released to auto")
+            case .yieldedToIdleStop:
+                holds[fan] = nil
+                cooldownUntil[fan] = now + Self.overrideCooldownSeconds
             case .correctionFailed(let detail), .readFailed(let detail):
                 recordError("fan \(fan): \(detail)")
             case .ok, .notOwned, .skippedDICT, .corrected:

@@ -120,6 +120,8 @@ public enum ReassertOutcome: Equatable, Sendable {
     case correctionFailed(String)
     /// The OS keeps reverting us (10 corrections within 60 s); the fan was released to auto.
     case overrideDetected(corrections: Int)
+    /// macOS stopped the fan at idle (mode 3); it was released rather than forced back to manual.
+    case yieldedToIdleStop
 }
 
 /// What the writer remembers about a fan it controls.
@@ -804,6 +806,15 @@ public final class FanWriter {
             target = raw
         } catch {
             return .readFailed("\(error)")
+        }
+
+        // macOS stopped the fan at idle (mode 3). Forcing manual over it is the race behind the
+        // 2026-11-27 incident (fan left manual at target 0), so hand the fan back instead. In
+        // failsafe we keep fighting: holding maximum matters more there.
+        if mode == FanKeyReader.idleStopMode, allowOverrideRelease {
+            HelperLog.warning("fan \(index): macOS stopped it at idle (mode 3); handing it back")
+            _ = release(fan: index, reason: "os_idle_stop")
+            return .yieldedToIdleStop
         }
 
         let modeOK = mode == 1

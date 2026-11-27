@@ -654,6 +654,24 @@ final class FanWriterTests: XCTestCase {
         XCTAssertEqual(writer.release(fan: 0, reason: "test"), .released)
     }
 
+    func testReassertionHandsAnIdleStoppedFanBackInsteadOfForcingManual() throws {
+        let smc = MockSMC.appleSilicon()
+        let (writer, _) = makeWriter(smc)
+        try writer.takeover(fan: 0, rpm: 3000)
+        smc.clearWrites()
+        smc.setUInt8("F0md", 3, attributes: 0xd0)       // macOS stops the fan at idle
+
+        XCTAssertEqual(writer.reassert(fan: 0, now: 0), .yieldedToIdleStop)
+        XCTAssertFalse(writer.isOwned(0))
+        XCTAssertFalse(smc.writes(to: "F0md").contains([1]), "never forced back to manual")
+
+        // In failsafe we keep holding the fan.
+        smc.setUInt8("F0md", 0, attributes: 0xd0)
+        try writer.takeover(fan: 0, rpm: 3000)
+        smc.setUInt8("F0md", 3, attributes: 0xd0)
+        guard case .corrected = writer.reassert(fan: 0, now: 1, allowOverrideRelease: false) else { return XCTFail() }
+    }
+
     func testReleaseAllContinuesAfterAFailure() throws {
         let smc = MockSMC.appleSilicon()
         let (writer, _) = makeWriter(smc)
