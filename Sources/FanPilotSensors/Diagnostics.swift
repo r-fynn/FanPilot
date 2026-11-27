@@ -105,7 +105,8 @@ public enum SensorDiagnostics {
         guard !shown.isEmpty else {
             return DiagnosticResult(status: .warning, message: "No temperature sensors found. Resetting the SMC may help.")
         }
-        let invalid = shown.filter { !$0.valid }.map { $0.sensor.name }
+        // A parked CPU core reads NaN (SMCSensorReader.readValue); that is normal, not a fault.
+        let invalid = shown.filter { !$0.valid && !($0.sensor.area == .cpu && $0.value.isNaN) }.map { $0.sensor.name }
         guard invalid.isEmpty else {
             let preview = invalid.prefix(5).joined(separator: ", ")
             let more = invalid.count > 5 ? " and \(invalid.count - 5) more" : ""

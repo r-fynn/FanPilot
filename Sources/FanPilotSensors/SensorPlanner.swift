@@ -48,7 +48,8 @@ public enum SensorPlanner {
         if let catalog {
             for row in catalog {
                 let value = row.source == .smc ? smc[row.key] : hidByName[row.key]
-                guard eligible(row.sensor.id, value) else { continue }
+                // NaN = a parked core (SMCSensorReader.readValue): list it, it comes back shortly.
+                guard eligible(row.sensor.id, value) || value?.isNaN == true else { continue }
                 listed.append(row.sensor)
                 used.insert(row.sensor.id)
             }

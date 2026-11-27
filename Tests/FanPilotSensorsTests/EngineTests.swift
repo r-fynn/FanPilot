@@ -177,6 +177,23 @@ final class SensorEngineTests: XCTestCase {
         XCTAssertEqual(snapshot.aggregates.hotSetMaxSensorID, "smc:TVD0")
     }
 
+    func testParkedCoreIsListedAsNAAndNeverCountsAs40C() throws {
+        let smc = Fixtures.m5ProSMC()
+        Fixtures.setTemp(smc, "Tp04", 2.2)             // parked when the plan is built
+        Fixtures.setTemp(smc, "Tp0G", 40)              // parked, other sentinel
+        let engine = Fixtures.engine(smc: smc)
+        let snapshot = engine.refresh()
+
+        XCTAssertTrue(engine.sensors.contains { $0.key == "Tp04" }, "a parked core does not vanish")
+        XCTAssertEqual(snapshot.reading(id: "smc:Tp04")?.valid, false)
+        XCTAssertEqual(snapshot.reading(id: "smc:Tp0G")?.valid, false, "40.0 is the parked sentinel")
+        XCTAssertGreaterThan(snapshot.aggregates.averageCPU ?? 0, 41, "parked cores do not drag the average")
+        XCTAssertEqual(SensorDiagnostics.evaluate(readings: snapshot.readings).status, .ok)
+
+        Fixtures.setTemp(smc, "Tp04", 71.3)
+        XCTAssertEqual(engine.refresh().reading(id: "smc:Tp04")?.valid, true, "unparked: live again")
+    }
+
     func testEngineNeverWrites() {
         let smc = Fixtures.m5ProSMC()
         let engine = Fixtures.engine(smc: smc)

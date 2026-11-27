@@ -104,8 +104,14 @@ public final class SMCSensorReader: @unchecked Sendable {
     public func readValue(_ key: FourCC) -> Double? {
         guard let value = try? smc.read(key), value.info.type == .flt || value.info.type == .sp78,
               let number = value.numericValue, number.isFinite else { return nil }
+        // Apple Silicon parks idle CPU clusters (M4 Pro swaps its two P-clusters every second or
+        // so); a parked core's `flt` key then reads exactly 2.2 or 40.0. NaN marks "present, no
+        // live reading" so a parked core is N/A rather than a fake 40 C or a vanished sensor.
+        if value.info.type == .flt, Self.isParkedSentinel(Float(number)) { return .nan }
         return number
     }
+
+    static func isParkedSentinel(_ value: Float) -> Bool { value == 2.2 || value == 40 }
 
     /// Reads many keys in one pass. Unreadable keys are absent from the result.
     public func readValues(_ keys: [FourCC]) -> [FourCC: Double] {
