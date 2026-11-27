@@ -29,10 +29,11 @@ final class HardwareSelfTestTests: XCTestCase {
 
     private func run(_ smc: MockSMC,
                      hot: StubHotSet = StubHotSet(45),
+                     settings: HardwareSelfTest.Settings = .init(),
                      onSleep: ((Int) -> Void)? = nil,
                      abortAfter: Int? = nil) -> HardwareSelfTest.Report {
         var sleeps = 0
-        let test = HardwareSelfTest(smc: smc, hotSet: hot,
+        let test = HardwareSelfTest(smc: smc, hotSet: hot, settings: settings,
                                     sleep: { _ in sleeps += 1; onSleep?(sleeps) },
                                     shouldAbort: { abortAfter.map { sleeps >= $0 } ?? false },
                                     output: { self.lines.append($0) })
@@ -115,6 +116,57 @@ final class HardwareSelfTestTests: XCTestCase {
         let report = run(smc)
         XCTAssertFalse(report.passed)
         XCTAssertTrue(report.verdict.contains("rejected"))
+        XCTAssertEqual(smc.byte("F0md"), 0)
+    }
+
+    private func busy(_ percent: Double) -> HardwareSelfTest.Settings {
+        var settings = HardwareSelfTest.Settings()
+        settings.spinFraction = percent / 100
+        return settings
+    }
+
+    func testSpeedingUpABusyFanRunsWarm() {
+        let smc = respondingFan()
+        smc.setFloat("F0Ac", 3500)                       // the system is already cooling
+        let report = run(smc, hot: StubHotSet(97), settings: busy(75))
+        XCTAssertTrue(report.passed, report.verdict)
+        XCTAssertTrue(lines.contains { $0.contains("cooling only") })
+        XCTAssertEqual(smc.byte("F0md"), 0)
+    }
+
+    func testBusyTestDoesNotStartAtTheAbortLimit() {
+        let smc = respondingFan()
+        smc.setFloat("F0Ac", 3500)
+        let report = run(smc, hot: StubHotSet(100), settings: busy(75))
+        XCTAssertFalse(report.passed)
+        XCTAssertTrue(smc.writes.isEmpty)
+    }
+
+    func testSlowingABusyFanKeepsTheConservativeLimits() {
+        let smc = respondingFan()
+        smc.setFloat("F0Ac", 3500)
+        let report = run(smc, hot: StubHotSet(85))        // default 10 % = 1750 RPM: below 3500
+        XCTAssertFalse(report.passed)
+        XCTAssertTrue(report.verdict.contains("--percent"), report.verdict)
+        XCTAssertTrue(smc.writes.isEmpty)
+    }
+
+    func testBusyTestStillAbortsAtTheFailsafeCeiling() {
+        let smc = respondingFan()
+        smc.setFloat("F0Ac", 3500)
+        let hot = StubHotSet(88)
+        let report = run(smc, hot: hot, settings: busy(75), onSleep: { if $0 == 12 { hot.set(100) } })
+        XCTAssertFalse(report.passed)
+        XCTAssertTrue(report.verdict.contains("too hot"), report.verdict)
+        XCTAssertEqual(smc.byte("F0md"), 0)
+    }
+
+    func testAFanThatSpinsButIgnoresTheTargetFails() {
+        let smc = MockSMC.appleSilicon()
+        smc.setFloat("F0Ac", 3500)                       // spinning, but never moves to the target
+        let report = run(smc, hot: StubHotSet(60), settings: busy(75))
+        XCTAssertFalse(report.passed)
+        XCTAssertTrue(report.verdict.contains("did not settle"), report.verdict)
         XCTAssertEqual(smc.byte("F0md"), 0)
     }
 

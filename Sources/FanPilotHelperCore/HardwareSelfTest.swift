@@ -26,6 +26,9 @@ public final class HardwareSelfTest {
         public var spinFraction = 0.10
         /// The fan counts as responding once its actual speed exceeds this.
         public var spinThresholdRPM: Double = 0
+        /// The fan follows the target if its last sampled speed is this close (fraction of the range).
+        /// Peak > 0 alone proves nothing when the fan was already spinning (a test under load).
+        public var followToleranceFraction = 0.10
         public init() {}
     }
 
@@ -81,11 +84,26 @@ public final class HardwareSelfTest {
             return finish(false, "fan \(info.index) cannot be controlled (\(reason)); FanPilot would be monitor-only here", step: "fan")
         }
         record("fan \(info.index)", .info, "\(info.backend.kind) mode key \(info.modeKey ?? "-") limits \(Int(info.minRPM))...\(Int(info.maxRPM)) RPM")
+        let target = (info.minRPM + settings.spinFraction * (info.maxRPM - info.minRPM)).rounded()
+        var currentRPM: Double?
         if let reading = try? FanKeyReader.reading(smc: smc, fan: info) {
             record("current", .info, "actual \(FanKeyReader.rpmText(reading.actualRPM)) RPM, target \(FanKeyReader.rpmText(reading.targetRPM)), \(CLISupport.modeText(reading.mode))")
             if reading.mode != 0 {
                 return finish(false, "the fan is already in \(CLISupport.modeText(reading.mode)); another tool or a previous run controls it. Run 'fanpilotctl auto all' first", step: "precondition")
             }
+            currentRPM = reading.actualRPM
+        }
+
+        // On a busy machine (the system already runs the fan above its minimum) a target above the
+        // current speed only adds cooling: step (b) holds the system's own speed, (c) runs faster,
+        // and an abort hands the fan back to the system. So the one limit that matters is the abort
+        // at the failsafe ceiling; starting below it is safe. An idle machine keeps the conservative
+        // limits.
+        let coolingOnly = currentRPM.map { $0 > info.minRPM && target > $0 } ?? false
+        let startLimit = coolingOnly ? Constants.failsafeTempMaxC : settings.maxStartTempC
+        let abortLimit = coolingOnly ? Constants.failsafeTempMaxC : settings.abortTempC
+        if coolingOnly {
+            record("direction", .info, "target \(Int(target)) RPM is above the current speed: cooling only, limits \(Int(startLimit)) C to start, \(Int(abortLimit)) C to abort")
         }
 
         let hot = hotSet.read()
@@ -93,12 +111,13 @@ public final class HardwareSelfTest {
         guard let startTemp = hot.maxTempC else {
             return finish(false, "no temperature can be read; refusing to touch the fans blind", step: "precondition")
         }
-        guard startTemp <= settings.maxStartTempC else {
-            return finish(false, "the machine is at \(CLISupport.tempText(startTemp)), above the \(Int(settings.maxStartTempC)) C limit for this test; let it cool down", step: "precondition")
+        guard coolingOnly ? startTemp < startLimit : startTemp <= startLimit else {
+            let hint = coolingOnly ? "let it cool down" : "let it cool down, or run with --percent 75 to test by speeding the fan up instead"
+            return finish(false, "the machine is at \(CLISupport.tempText(startTemp)), above the \(Int(startLimit)) C limit for this test; \(hint)", step: "precondition")
         }
 
         let writer = FanWriter(smc: smc, topology: topology, sleep: sleeper)
-        let report = hardwareSteps(writer: writer, info: info)
+        let report = hardwareSteps(writer: writer, info: info, target: target, abortTempC: abortLimit)
         // Whatever happened above, nothing may be left in manual mode.
         writer.releaseAll(reason: "selftest cleanup")
         _ = writer.forceRelease(fan: info.index, reason: "selftest cleanup")
@@ -111,7 +130,7 @@ public final class HardwareSelfTest {
 
     // MARK: Steps b - d
 
-    private func hardwareSteps(writer: FanWriter, info: FanInfo) -> Report {
+    private func hardwareSteps(writer: FanWriter, info: FanInfo, target: Double, abortTempC: Double) -> Report {
         // (b) Manual mode alone.
         output("== (b) manual mode ==")
         do {
@@ -136,7 +155,6 @@ public final class HardwareSelfTest {
 
         // (c) Spin the fan.
         output("== (c) spin up ==")
-        let target = (info.minRPM + settings.spinFraction * (info.maxRPM - info.minRPM)).rounded()
         let write: FanWrite
         do {
             write = try writer.setTarget(fan: info.index, rpm: target)
@@ -146,6 +164,7 @@ public final class HardwareSelfTest {
         record("target", .info, "\(Int(write.applied)) RPM (minimum + \(Int(settings.spinFraction * 100)) % of the range)")
 
         var peak = 0.0
+        var last = -1.0
         var changes = 0
         var elapsed: TimeInterval = 0
         while elapsed <= settings.spinSeconds {
@@ -157,13 +176,14 @@ public final class HardwareSelfTest {
             output(String(format: "  t=%4.1f s  actual %5.0f RPM  target %5.0f  mode %d  hot set %@",
                           elapsed, actual, tg, mode, CLISupport.tempText(temp)))
             peak = max(peak, actual)
+            last = actual
             if mode != 1 || abs(tg - write.applied) > FanWriter.reassertToleranceRPM { changes += 1 }
             guard let temp else {
                 record("temperature", .abort, "no temperature readable during the test")
                 return finish(false, "aborted: lost sight of the temperatures", step: "spin")
             }
-            if temp >= settings.abortTempC {
-                record("temperature", .abort, "\(CLISupport.tempText(temp)) reached the abort limit of \(Int(settings.abortTempC)) C")
+            if temp >= abortTempC {
+                record("temperature", .abort, "\(CLISupport.tempText(temp)) reached the abort limit of \(Int(abortTempC)) C")
                 return finish(false, "aborted: the machine got too hot during the test", step: "spin")
             }
             if elapsed >= settings.spinSeconds { break }
@@ -177,6 +197,13 @@ public final class HardwareSelfTest {
         }
         guard peak > settings.spinThresholdRPM else {
             return finish(false, "the fan never responded to the target: manual mode is accepted but has no effect (RISK R1/R2)", step: "spin")
+        }
+        let tolerance = settings.followToleranceFraction * (info.maxRPM - info.minRPM)
+        let follows = abs(last - write.applied) <= tolerance
+        record("follows the target", follows ? .pass : .fail,
+               "last sample \(Int(last)) RPM, target \(Int(write.applied)), tolerance \(Int(tolerance))")
+        guard follows else {
+            return finish(false, "the fan spins but did not settle at the target: manual mode is accepted but the target is not honored (RISK R2)", step: "spin")
         }
 
         // (d) Release.

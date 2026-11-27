@@ -37,7 +37,10 @@ enum CLI {
                                          when the helper is not running ('sudo fanpilotctl auto all')
 
     Hardware tests (root, supervised):
-      selftest [--fan N] [--yes]         Phase 0: does this Mac honor manual fan control?
+      selftest [--fan N] [--percent N] [--yes]
+                                         Phase 0: does this Mac honor manual fan control?
+                                         (--percent: target = min + N % of range, default 10;
+                                         above the current speed it runs on a busy, warm Mac)
       smc-write KEY HEX [--yes]          write a fan key by hand (F<n>Tg, F<n>md, F<n>Md, Ftst, FS! only)
 
     Exit status: 0 ok, 1 failed, 2 usage, 3 helper not reachable, 4 needs root.

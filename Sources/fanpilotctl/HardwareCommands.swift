@@ -56,7 +56,13 @@ enum HardwareCommands {
             }
             settings.fan = fan
         }
-        guard args.isEmpty else { throw CLISupport.UsageError("usage: selftest [--fan N] [--yes]") }
+        if let text = try CLISupport.takeOption("--percent", from: &args) {
+            guard let percent = Double(text), (1...100).contains(percent) else {
+                throw CLISupport.UsageError("--percent needs 1...100 (target = minimum + N % of the range)")
+            }
+            settings.spinFraction = percent / 100
+        }
+        guard args.isEmpty else { throw CLISupport.UsageError("usage: selftest [--fan N] [--percent N] [--yes]") }
         try CLI.requireRoot("The hardware self-test")
 
         // The helper writes the same keys; two writers would corrupt the observation.
@@ -68,9 +74,10 @@ enum HardwareCommands {
         print("""
         FanPilot hardware self-test (Phase 0)
 
-        This will put fan \(settings.fan) into manual mode on THIS Mac and run it at about 10 % of its range for
+        This will put fan \(settings.fan) into manual mode on THIS Mac and run it at about \(Int(settings.spinFraction * 100)) % of its range for
         15 seconds, then return it to the system. It refuses to start above \(Int(settings.maxStartTempC)) C, stops and releases at
-        \(Int(settings.abortTempC)) C, and always tries to hand the fan back, also on Ctrl-C.
+        \(Int(settings.abortTempC)) C (both \(Int(Constants.failsafeTempMaxC)) C when the target is above the current speed,
+        since then it only adds cooling), and always tries to hand the fan back, also on Ctrl-C.
         If anything looks wrong afterwards:  sudo fanpilotctl auto all
         """)
         guard CLI.confirm("Run the test?", assumeYes: assumeYes) else {
