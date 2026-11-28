@@ -836,6 +836,12 @@ def map_row(fan, duty, status, rows, reqs, began, now, window):
             "fan_rpm": mean([r.get("fan_rpm_mean") for r in w]), "tok_s": mean(tps)}
 
 
+MAP_START_C = 75.0     # each fan level starts from below this hot set
+MAP_PAUSE_DUTY = 0.02  # "paused" load while cooling down (wakes on the next duty change)
+MAP_COOL_MAX_S = 300
+MAP_GRACE_S = 20.0     # a failsafe trip this early in a cell is carried-in heat: retry the cell
+
+
 def mean_steady(rows, now, window, tol):
     """Duty-cycled load: steady when the hot-set mean of the last window is within tol of the one before."""
     def wmean(lo, hi):
@@ -978,6 +984,9 @@ def run_map(args):
             if time.time() >= deadline:
                 raise RuntimeError(f"fans stayed stopped by macOS for {args.prewarm_max:.0f} s")
             time.sleep(2)
+        # Warm up with the fans at the highest level: the warm-up runs at full load.
+        wait_failsafe_clear(ctl)
+        holder = start_holder(ctl, max(fans), 900 + HOLD_MARGIN)
         # The first request also loads the model (minutes for a large one): no cell may include that.
         warm_deadline = time.time() + 900
         while not any(r.get("ok") for r in reqs):
@@ -987,14 +996,34 @@ def run_map(args):
                 raise RuntimeError("no request completed within 900 s (model load?)")
             time.sleep(2)
         log("model warm; starting the grid")
+
+        def cool_down(fan_pct):
+            """Pause the load with the fans at this level until the hot set is below MAP_START_C."""
+            nonlocal holder, cur_fan
+            duty[0] = MAP_PAUSE_DUTY
+            wait_failsafe_clear(ctl)
+            stop_holder(holder)
+            holder = start_holder(ctl, max(fans), MAP_COOL_MAX_S + HOLD_MARGIN)
+            cur_fan = None
+            deadline = time.time() + MAP_COOL_MAX_S
+            while (read_temps(ctl).get("hotset") or 0) > MAP_START_C and time.time() < deadline:
+                time.sleep(2)
+            stop_holder(holder)
+            holder = start_holder(ctl, fan_pct, len(duties) * args.cal_max + HOLD_MARGIN)
+            cur_fan = fan_pct
+
         for fan in fans:
+            cool_down(fan)
             for d in duties:
                 for attempt in range(1, CAL_ATTEMPTS + 1):
                     wait_failsafe_clear(ctl)
                     if cur_fan != fan or attempt > 1 or holder is None or holder.poll() is not None:
-                        stop_holder(holder)
-                        holder = start_holder(ctl, fan, len(duties) * args.cal_max + HOLD_MARGIN)
-                        cur_fan = fan
+                        if attempt > 1:
+                            cool_down(fan)
+                        else:
+                            stop_holder(holder)
+                            holder = start_holder(ctl, fan, len(duties) * args.cal_max + HOLD_MARGIN)
+                            cur_fan = fan
                     sampler.set_expect(str(fan), holder)
                     duty[0] = d / 100.0
                     began, last_fs = time.time(), time.time()
@@ -1005,13 +1034,14 @@ def run_map(args):
                         now = time.time()
                         if load_err:
                             raise RuntimeError(load_err[0])
+                        early = now - began < MAP_GRACE_S   # heat carried in from before this cell
                         if sampler.problem:
-                            status = "over" if failsafe_active(ctl) else "invalid"
+                            status = "over" if failsafe_active(ctl) and not early else "invalid"
                             break
                         if now - last_fs >= 5:
                             last_fs = now
                             if failsafe_active(ctl):
-                                status = "over"
+                                status = "invalid" if early else "over"
                                 break
                         hot = hot_now(began)
                         if hot is not None and hot >= args.map_abort:
