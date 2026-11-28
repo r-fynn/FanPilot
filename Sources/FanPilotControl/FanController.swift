@@ -306,7 +306,8 @@ public struct FanController: Sendable {
         if anyDemandDriven && !sensorsLost {
             batteryPercent = BatteryDemand.percent(batteryC: temps.battery, settings: policy.battery)
             feedforwardPercent = feedforward.evaluate(powerW: powerW, settings: policy.feedforward, now: now)
-            powerFloorPercent = powerFloor.evaluate(powerW: powerW, settings: policy.powerFloor, now: now)
+            powerFloorPercent = powerFloor.evaluate(powerW: powerW, settings: policy.powerFloor, now: now,
+                                                     hotC: temps.emergencyTemperature)
         } else {
             feedforward.reset()
             powerFloor.reset()

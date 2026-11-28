@@ -15,6 +15,41 @@ final class PowerFloorEngineTests: XCTestCase {
         }
     }
 
+    func testTheHoldEndsEarlyOnceTheChipHasCooledButNotWhileItIsWarm() {
+        var e = PowerFloorEngine()
+        XCTAssertEqual(e.evaluate(powerW: 33, settings: defaults, now: 0, hotC: 90), 100)
+        XCTAssertEqual(e.evaluate(powerW: 33, settings: defaults, now: 1, hotC: 92), 100)
+        // Load pauses while still warm: the hold keeps the fans up.
+        for t in 2..<60 {
+            XCTAssertEqual(e.evaluate(powerW: 1, settings: defaults, now: Double(t), hotC: 70), 100, "t=\(t)")
+        }
+        // The chip cools below 55 C: the hold ends at once, long before 300 s.
+        XCTAssertNil(e.evaluate(powerW: 1, settings: defaults, now: 60, hotC: 50))
+        // Load comes back: the floor rises again immediately.
+        e = PowerFloorEngine()
+        XCTAssertEqual(e.evaluate(powerW: 33, settings: defaults, now: 0, hotC: 50), 100, "a cool chip never blocks the rise")
+    }
+
+    func testWithoutATemperatureOrWithTheEarlyEndOffTheHoldIsTimeBased() {
+        var off = defaults
+        off.holdReleaseBelowC = 0
+        for (settings, hot) in [(defaults, nil), (off, 40.0)] as [(PowerFloorSettings, Double?)] {
+            var e = PowerFloorEngine()
+            _ = e.evaluate(powerW: 33, settings: settings, now: 0, hotC: hot)
+            _ = e.evaluate(powerW: 33, settings: settings, now: 1, hotC: hot)
+            XCTAssertEqual(e.evaluate(powerW: 1, settings: settings, now: 200, hotC: hot), 100)
+            XCTAssertNil(e.evaluate(powerW: 1, settings: settings, now: 400, hotC: hot))
+        }
+    }
+
+    func testHoldReleaseSettingDecodesWithADefaultAndClamps() throws {
+        let old = try JSONDecoder().decode(PowerFloorSettings.self, from: Data(#"{"startW":6,"fullW":10}"#.utf8))
+        XCTAssertEqual(old.holdReleaseBelowC, 55)
+        var s = defaults
+        s.holdReleaseBelowC = 500
+        XCTAssertEqual(s.normalized().holdReleaseBelowC, 90)
+    }
+
     func testDisabledGivesNothing() {
         var e = PowerFloorEngine()
         var s = defaults

@@ -253,23 +253,29 @@ public struct PowerFloorSettings: Codable, Equatable, Hashable, Sendable {
     public var tauS: Double
     public var holdSeconds: Double
     public var maxPercent: Double
+    /// The hold ends early once the hottest reading is below this (the chip has cooled: holding the
+    /// fans up any longer only wears them). 0 disables the early end.
+    public var holdReleaseBelowC: Double
 
     public static let defaultStartW: Double = 8
     public static let defaultFullW: Double = 14
     public static let defaultHoldSeconds: Double = 300
+    public static let defaultHoldReleaseBelowC: Double = 55
 
     public init(enabled: Bool = true, startW: Double = 8, fullW: Double = 14, tauS: Double = 3,
-                holdSeconds: Double = 300, maxPercent: Double = 100) {
+                holdSeconds: Double = 300, maxPercent: Double = 100,
+                holdReleaseBelowC: Double = PowerFloorSettings.defaultHoldReleaseBelowC) {
         self.enabled = enabled
         self.startW = startW
         self.fullW = fullW
         self.tauS = tauS
         self.holdSeconds = holdSeconds
         self.maxPercent = maxPercent
+        self.holdReleaseBelowC = holdReleaseBelowC
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, startW, fullW, tauS, holdSeconds, maxPercent
+        case enabled, startW, fullW, tauS, holdSeconds, maxPercent, holdReleaseBelowC
     }
 
     public init(from decoder: Decoder) throws {
@@ -279,7 +285,8 @@ public struct PowerFloorSettings: Codable, Equatable, Hashable, Sendable {
                   fullW: c.value(.fullW, default: Self.defaultFullW),
                   tauS: c.value(.tauS, default: 3),
                   holdSeconds: c.value(.holdSeconds, default: Self.defaultHoldSeconds),
-                  maxPercent: c.value(.maxPercent, default: 100))
+                  maxPercent: c.value(.maxPercent, default: 100),
+                  holdReleaseBelowC: c.value(.holdReleaseBelowC, default: Self.defaultHoldReleaseBelowC))
     }
 
     public func normalized() -> PowerFloorSettings {
@@ -289,6 +296,8 @@ public struct PowerFloorSettings: Codable, Equatable, Hashable, Sendable {
         copy.tauS = sanitized(copy.tauS, in: 0.5...30, fallback: 3)
         copy.holdSeconds = sanitized(copy.holdSeconds, in: 0...1800, fallback: Self.defaultHoldSeconds)
         copy.maxPercent = sanitized(copy.maxPercent, in: 0...100, fallback: 100)
+        copy.holdReleaseBelowC = sanitized(copy.holdReleaseBelowC, in: 0...90,
+                                           fallback: Self.defaultHoldReleaseBelowC)
         return copy
     }
 }

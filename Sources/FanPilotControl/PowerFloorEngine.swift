@@ -23,7 +23,10 @@ public struct PowerFloorEngine: Equatable, Sendable {
     }
 
     /// Percent to demand (0 < p <= 100) or nil for "nothing".
-    public mutating func evaluate(powerW: Double?, settings: PowerFloorSettings, now: TimeInterval) -> Double? {
+    /// `hotC` (the hottest reading) ends a hold early once the chip has cooled below
+    /// `holdReleaseBelowC`; nil keeps the plain time-based hold.
+    public mutating func evaluate(powerW: Double?, settings: PowerFloorSettings, now: TimeInterval,
+                                  hotC: Double? = nil) -> Double? {
         let s = settings.normalized()
         guard s.enabled, let powerW, powerW.isFinite, powerW >= 0 else {
             reset()
@@ -42,7 +45,8 @@ public struct PowerFloorEngine: Equatable, Sendable {
         }
         let avg = averageW ?? powerW
         let raw = s.maxPercent * Swift.min(Swift.max((avg - s.startW) / (s.fullW - s.startW), 0), 1)
-        if raw >= heldPercent || now - heldAt >= s.holdSeconds {
+        let cooled = s.holdReleaseBelowC > 0 && (hotC.map { $0 < s.holdReleaseBelowC } ?? false)
+        if raw >= heldPercent || now - heldAt >= s.holdSeconds || cooled {
             heldPercent = raw
             heldAt = now
         }
