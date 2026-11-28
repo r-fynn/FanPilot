@@ -62,10 +62,22 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
         COMMIT="$COMMIT-dirty"
     fi
+    # Commits at which fanpilotd is identical to HEAD's: from the last commit that touched anything
+    # compiled into it up to HEAD. Empty when git cannot tell (the app then compares exactly).
+    COMPAT=""
+    HELPER_PATHS=(Package.swift Package.resolved Sources/CSMC Sources/FanPilotKit Sources/FanPilotSensors
+                  Sources/FanPilotHelperCore Sources/fanpilotd ":(exclude)Sources/FanPilotKit/BuildStamp.swift")
+    if HELPER_LAST="$(git -C "$ROOT" log -1 --format=%H -- "${HELPER_PATHS[@]}" 2>/dev/null)" && [ -n "$HELPER_LAST" ]; then
+        ABBREV=$(( ${#COMMIT} ))
+        case "$COMMIT" in *-dirty) ABBREV=$(( ${#COMMIT} - 6 )) ;; esac
+        COMPAT="$(git -C "$ROOT" rev-list --abbrev-commit --abbrev="$ABBREV" "$HELPER_LAST^..HEAD" 2>/dev/null \
+            | sed 's/.*/"&"/' | paste -sd, - | sed 's/,/, /g' || true)"
+    fi
     STAMP_BACKUP="$(mktemp "${TMPDIR:-/tmp}/fanpilot-buildstamp.XXXXXX")"
     cp "$STAMP_FILE" "$STAMP_BACKUP"
     trap restore_stamp EXIT
     sed -i '' -E "s/(public static let commit = )\"[^\"]*\"/\1\"$COMMIT\"/" "$STAMP_FILE"
+    sed -i '' -E "s/(public static let helperCompatible: \\[String\\] = )\\[[^]]*\\]/\\1[$COMPAT]/" "$STAMP_FILE"
     grep -q "\"$COMMIT\"" "$STAMP_FILE" || die "could not stamp $STAMP_FILE"
     info "swift build -c release (build $COMMIT)"
     # One invocation per product: with several --product flags the build system only honors the last.

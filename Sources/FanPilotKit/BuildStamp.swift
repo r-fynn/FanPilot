@@ -4,4 +4,9 @@
 /// stale helper can be spotted. Plain `swift build` keeps "dev".
 public enum BuildStamp {
     public static let commit = "dev"
+
+    /// Short hashes of the commits at which fanpilotd is identical to this build's (the last commit
+    /// that touched helper code up to this one), so an app-only commit does not flag the helper as
+    /// stale. Stamped by `scripts/build_app.sh`; empty when unknown.
+    public static let helperCompatible: [String] = []
 }

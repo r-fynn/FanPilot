@@ -57,10 +57,8 @@ extension AppModel {
     /// The installed helper was built from another revision than this app (or predates the stamp).
     var helperIsStale: Bool {
         guard helper.isConnected, let hello = helper.hello else { return false }
-        let app = BuildStamp.commit
-        guard app != "dev" else { return false }
-        guard let build = hello.build else { return true }
-        return build != "dev" && build != app
+        HelperFreshness.isStale(app: BuildStamp.commit, helperBuild: hello.build,
+                                compatible: BuildStamp.helperCompatible)
     }
 
     // MARK: Parked cores
