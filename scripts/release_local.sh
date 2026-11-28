@@ -21,7 +21,10 @@ INSTALLED="/Applications/FanPilot.app"
 BACKUP="/Applications/FanPilot.previous.app"
 BUILT="$ROOT/build/FanPilot.app"
 HELPER="/Library/PrivilegedHelperTools/com.fanpilot.helper"
-HELPER_SOURCES=(Sources/FanPilotHelperCore Sources/FanPilotKit Sources/FanPilotSensors Sources/CSMC Sources/fanpilotd)
+# Everything compiled into fanpilotd (same list as HELPER_PATHS in build_app.sh). BuildStamp.swift is
+# rewritten at build time, so its committed default does not count as a helper change.
+HELPER_SOURCES=(Package.swift Package.resolved Sources/CSMC Sources/FanPilotKit Sources/FanPilotSensors
+                Sources/FanPilotHelperCore Sources/fanpilotd ":(exclude)Sources/FanPilotKit/BuildStamp.swift")
 TAG="local-$(date +%Y%m%d-%H%M)"
 RUN_TESTS=1
 DRY=0
@@ -118,20 +121,35 @@ run rm -rf "$INSTALLED"
 run ditto "$BUILT" "$INSTALLED"
 run open "$INSTALLED"
 
-step "Checking whether the helper needs reinstalling"
-src_time="$(git log -1 --format=%ct -- "${HELPER_SOURCES[@]}")"
-if [ ! -e "$HELPER" ]; then
-    echo "    helper is not installed. Install it with:  sudo scripts/install_helper.sh"
-else
-    helper_time="$(stat -f %m "$HELPER")"
-    echo "    helper sources last changed $(date -r "${src_time:-0}" '+%F %T'); installed helper dated $(date -r "$helper_time" '+%F %T')"
-    if [ "${src_time:-0}" -gt "$helper_time" ]; then
-        echo "    Helper sources are newer than the installed helper. Reinstall it with:"
-        echo "        sudo scripts/install_helper.sh"
-    else
-        echo "    installed helper is up to date"
+# Compares the build stamp inside the installed helper (a plain string in the binary) with the git
+# history: stale iff a helper source changed after the commit it was built from.
+check_helper() {
+    local reinstall="        sudo scripts/install_helper.sh"
+    if [ ! -e "$HELPER" ]; then
+        echo "    helper is not installed. Install it with:  sudo scripts/install_helper.sh"
+        return
     fi
-fi
+    local stamp stale
+    stamp="$(strings "$HELPER" | grep -E '^[0-9a-f]{7,40}(-dirty)?$' | head -1 || true)"
+    case "$stamp" in
+        "")      echo "    the installed helper's revision is unknown (no build stamp). Reinstall it with:"; echo "$reinstall"; return ;;
+        *-dirty) echo "    the installed helper was built from a dirty tree ($stamp). Reinstall it with:"; echo "$reinstall"; return ;;
+    esac
+    if ! git -C "$ROOT" cat-file -e "$stamp^{commit}" 2>/dev/null; then
+        echo "    the installed helper's revision ($stamp) is not a known commit. Reinstall it with:"; echo "$reinstall"; return
+    fi
+    stale="$(git -C "$ROOT" log --oneline "$stamp..HEAD" -- "${HELPER_SOURCES[@]}")"
+    if [ -n "$stale" ]; then
+        echo "    Helper sources changed since the installed helper ($stamp):"
+        echo "$stale" | sed 's/^/        /'
+        echo "    Reinstall it with:"; echo "$reinstall"
+    else
+        echo "    installed helper ($stamp) matches the current helper sources"
+    fi
+}
+
+step "Checking whether the helper needs reinstalling"
+check_helper
 
 step "Tagging $TAG"
 run git tag "$TAG"
