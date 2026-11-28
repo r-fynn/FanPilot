@@ -306,8 +306,13 @@ final class EngineHarness {
         engine = HelperEngine(smc: smc, hotSet: hot, config: config, model: model,
                               clock: { clock.now },
                               sleep: { sleeper.record($0) })
+        // Deterministic power source: battery unless a test says otherwise (parking needs the adapter).
+        engine.onACPower = { [weak self] in self?.onAC ?? false }
         if start { engine.start() }
     }
+
+    /// What `engine.onACPower` reports.
+    var onAC = false
 
     /// Opens a connection and says hello.
     @discardableResult

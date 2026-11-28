@@ -474,3 +474,80 @@ final class HelperGuardTests: XCTestCase {
         assertReleased(h)
     }
 }
+
+/// Parked guard holds: a client that vanishes while the Mac is cool and on its adapter leaves its
+/// fans at minimum instead of handing them into macOS's idle stop.
+final class HelperParkTests: XCTestCase {
+    private let min0: Float = 1200
+    private let max0: Float = 5349
+
+    private func parkedHarness(hot: Double = 45) -> EngineHarness {
+        let h = EngineHarness(hot: StubHotSet(hot), config: .guarded())
+        h.onAC = true
+        h.connect(1)
+        XCTAssertTrue(h.send(.set(fan: 0, rpm: 3000, ttl: nil), from: 1).reply.ok)
+        XCTAssertTrue(h.send(.set(fan: 1, rpm: 3000, ttl: nil), from: 1).reply.ok)
+        return h
+    }
+
+    func testCoolDisconnectOnAdapterParksAtMinimum() {
+        let h = parkedHarness()
+        h.engine.connectionClosed(1)
+        XCTAssertEqual(h.smc.byte("F0md"), 1, "still manual: macOS cannot idle-stop it")
+        XCTAssertEqual(h.smc.float("F0Tg"), Float(h.engine.fanWriter.topology.fan(0)?.minRPM ?? 0))
+        XCTAssertEqual(h.engine.holdList.map(\.guardHold), [true, true])
+        h.run(600)
+        XCTAssertEqual(h.smc.byte("F0md"), 1, "a parked fan is not released when cool")
+        XCTAssertEqual(h.engine.holdList.count, 2)
+    }
+
+    func testCoolDisconnectOnBatteryStillReleases() {
+        let h = parkedHarness()
+        h.onAC = false
+        h.engine.connectionClosed(1)
+        XCTAssertEqual(h.smc.byte("F0md"), 0)
+        XCTAssertTrue(h.engine.holdList.isEmpty)
+    }
+
+    func testAParkedFanEscalatesToMaximumWhenHotAndParksAgainOnceCool() {
+        let h = parkedHarness()
+        h.engine.connectionClosed(1)
+        h.hot.set(80)
+        h.run(3)
+        XCTAssertEqual(h.smc.float("F0Tg"), max0, "hot: raised to maximum")
+        h.hot.set(50)
+        h.run(200)
+        XCTAssertEqual(h.smc.byte("F0md"), 1)
+        XCTAssertEqual(h.smc.float("F0Tg"), Float(h.engine.fanWriter.topology.fan(0)?.minRPM ?? 0), "cool on adapter: parked again, not released")
+    }
+
+    func testAParkedFanIsReleasedWhenTheMacGoesOnBattery() {
+        let h = parkedHarness()
+        h.engine.connectionClosed(1)
+        h.onAC = false
+        h.run(2)
+        XCTAssertEqual(h.smc.byte("F0md"), 0)
+        XCTAssertTrue(h.engine.holdList.isEmpty)
+    }
+
+    func testExplicitAutoAndANewClientBothEndTheParking() {
+        let h = parkedHarness()
+        h.engine.connectionClosed(1)
+        h.connect(2)
+        XCTAssertTrue(h.send(.set(fan: 0, rpm: 4000, ttl: nil), from: 2).reply.ok)
+        XCTAssertEqual(h.smc.float("F0Tg"), 4000, "a new client takes over at once")
+        XCTAssertTrue(h.send(.auto(.all), from: 2).reply.ok)
+        XCTAssertEqual(h.smc.byte("F0md"), 0)
+        XCTAssertTrue(h.engine.holdList.isEmpty, "auto releases everything, parked or not")
+    }
+
+    func testParkingEndsAtTheGuardTimeLimit() {
+        let h = EngineHarness(hot: StubHotSet(45), config: .guarded(maxSeconds: 60))
+        h.onAC = true
+        h.connect(1)
+        XCTAssertTrue(h.send(.set(fan: 0, rpm: 3000, ttl: nil), from: 1).reply.ok)
+        h.engine.connectionClosed(1)
+        h.run(61)
+        XCTAssertEqual(h.smc.byte("F0md"), 0)
+    }
+}

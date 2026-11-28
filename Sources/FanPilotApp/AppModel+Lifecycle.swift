@@ -129,7 +129,21 @@ extension AppModel {
         monitor?.stop()
         power.stop()
         hotKeys.configure(showWindow: nil, toggleMenu: nil)
-        client.releaseAllAndStop(timeout: 2)
+        if parksFansOnQuit {
+            // Leave the fans with the helper: it parks them at minimum (or keeps them at maximum when
+            // warm) instead of handing them into macOS's idle stop, which the next launch cannot take
+            // back from until macOS spins the fans again.
+            client.stop()
+        } else {
+            client.releaseAllAndStop(timeout: 2)
+        }
+    }
+
+    /// Quitting in a temperature-driven mode on the adapter with "keep fans running" on.
+    var parksFansOnQuit: Bool {
+        let policy = settings.policy
+        guard policy.hold.onAdapter, powerSource == .adapter else { return false }
+        return policy.perFan.contains { [.boost, .curve, .target].contains($0.mode) }
     }
 
     // MARK: Helper install flow

@@ -1,5 +1,6 @@
 import FanPilotKit
 import Foundation
+import IOKit.ps
 
 /// The helper's brain: protocol handling, per-connection ownership, leases, the 1 Hz maintenance
 /// tick, the thermal failsafe and the release-on-everything rules (docs/SPEC.md 4.4 and 4.5).
@@ -48,6 +49,19 @@ public final class HelperEngine {
         var since: TimeInterval
         /// Non-nil marks a guard hold: the client is gone, the helper keeps the fan at maximum while warm.
         var guardSince: TimeInterval?
+        /// A parked guard hold: the client is gone while the Mac is cool and on its adapter, so the fan
+        /// is kept at minimum (instead of being released into macOS's idle stop, which the next
+        /// controller cannot take over). It escalates to maximum if the hot set reaches the guard line.
+        var parked = false
+    }
+
+    /// True on the power adapter. Parking (see `Hold.parked`) only happens on the adapter.
+    public var onACPower: () -> Bool = HelperEngine.systemOnACPower
+
+    public static func systemOnACPower() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return false }
+        return (type as String) == kIOPSACPowerValue
     }
 
     private struct ConnectionState {
@@ -798,10 +812,30 @@ public final class HelperEngine {
             }
             return
         }
-        // 5. Today's behaviour.
+        // 5. Cool, on the adapter: park at minimum so macOS cannot idle-stop the fan.
+        if config.guardEnabled, !shuttingDown, failsafe.state == .normal, onACPower(),
+           writer.isOwned(fan), writer.ownership(of: fan)?.releasePending != true,
+           let info = topology.fan(fan), info.backend.canControl, isManual(info) {
+            park(fan: fan, info: info, since: previous.since, now: now, reason: reason)
+            return
+        }
+        // 6. Today's behaviour.
         if reason == "lease expired" { HelperLog.warning("fan \(fan): lease expired, returning to auto") }
         holds[fan] = nil
         writer.release(fan: fan, reason: reason)
+    }
+
+    /// Retargets an owned manual fan to its minimum and marks it as a parked guard hold.
+    private func park(fan: Int, info: FanInfo, since: TimeInterval, now: TimeInterval, reason: String) {
+        do {
+            try writer.takeover(fan: fan, rpm: info.minRPM)
+            holds[fan] = Hold(owner: nil, clientRPM: nil, leaseExpiry: nil, since: since, guardSince: now, parked: true)
+            HelperLog.info("fan \(fan): \(reason) while cool on the adapter; parked at minimum (not released into idle stop)")
+        } catch {
+            recordError("guard could not park fan \(fan) at minimum: \(error)")
+            holds[fan] = nil
+            writer.release(fan: fan, reason: "guard could not park: \(error)")
+        }
     }
 
     /// Tick step: ends guard holds once the hot set has stayed cool (or the time limit passed) and
@@ -819,12 +853,35 @@ public final class HelperEngine {
             guardCoolSince = nil      // warm again, or no reading (the blind path owns that case)
         }
         let cooled = guardCoolSince.map { now - $0 >= config.guardCoolSeconds } ?? false
+        let hot = (lastHotReading?.maxTempC).map { $0 >= config.guardHoldAboveC } ?? false
         for fan in guards {
-            guard let since = holds[fan]?.guardSince else { continue }
-            if cooled || now - since >= config.guardMaxSeconds {
+            guard let since = holds[fan]?.guardSince, let parked = holds[fan]?.parked else { continue }
+            if now - since >= config.guardMaxSeconds {
                 holds[fan] = nil
-                writer.release(fan: fan, reason: cooled ? "guard: cooled" : "guard: time limit")
-            } else if let info = topology.fan(fan), writer.isOwned(fan), isManual(info), !isHeldAtMaximum(info) {
+                writer.release(fan: fan, reason: "guard: time limit")
+            } else if parked {
+                // Parked at minimum: escalate to maximum when the Mac gets hot; leave it when on battery.
+                if hot {
+                    holds[fan]?.parked = false    // falls through to the retarget to maximum below
+                    HelperLog.warning("fan \(fan): parked fan, hot set reached \(Int(config.guardHoldAboveC)) C; guard raises it to maximum")
+                } else {
+                    if !onACPower() {
+                        holds[fan] = nil
+                        writer.release(fan: fan, reason: "guard: parked fan released on battery")
+                    }
+                    continue
+                }
+            } else if cooled {
+                if onACPower(), let info = topology.fan(fan), writer.isOwned(fan), isManual(info) {
+                    park(fan: fan, info: info, since: holds[fan]?.since ?? now, now: now, reason: "guard: cooled")
+                } else {
+                    holds[fan] = nil
+                    writer.release(fan: fan, reason: "guard: cooled")
+                }
+                continue
+            }
+            if holds[fan]?.parked == true { continue }
+            if let info = topology.fan(fan), writer.isOwned(fan), isManual(info), !isHeldAtMaximum(info) {
                 // Only a fan we already own in manual mode is retargeted; anything else is left to the
                 // reassertion and ownership sweep below, which hand it back.
                 do { try writer.takeover(fan: fan, rpm: info.maxRPM) } catch {
