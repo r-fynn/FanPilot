@@ -22,6 +22,28 @@ final class HoldPolicyTests: XCTestCase {
 
     private func allAuto(_ out: ControllerOutput) -> Bool { out.directives.allSatisfy { $0.command == .auto } }
 
+    // MARK: Power floor early end
+
+    /// The hot set includes rail sensors ("Other") that sit near 60 C at idle; the early end of the
+    /// power-floor hold must look at the chip (`highest`), or it never fires.
+    func testPowerFloorHoldEndsOnceTheChipIsCoolEvenWithWarmRails() {
+        var p = curvePolicy()
+        p.powerFloor = PowerFloorSettings(startW: 6, fullW: 10)
+        var h = harness(p)
+        h.powerW = 33
+        var hot = TemperatureInputs.uniform(80, sampledAt: 0)
+        XCTAssertEqual(h.step(to: 0, temps: hot).powerFloorPercent, 100)
+        h.powerW = 2
+        for t in 1...5 {
+            hot = TemperatureInputs.uniform(70, sampledAt: Double(t))
+            XCTAssertEqual(h.step(to: Double(t), temps: hot).powerFloorPercent, 100, "warm chip: still held")
+        }
+        var cool = TemperatureInputs.uniform(45, sampledAt: 6)
+        cool.hotSetMax = 61
+        // The hold is over; what is left is the smoothed power still decaying (a few percent).
+        XCTAssertLessThan(h.step(to: 6, temps: cool).powerFloorPercent ?? 0, 10, "chip at 45 C: hold over, despite a 61 C rail")
+    }
+
     // MARK: Hold
 
     func testAdapterHoldsAtMinimumAndNeverReleases() {
