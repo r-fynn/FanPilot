@@ -71,6 +71,10 @@ final class HelperClient: @unchecked Sendable {
     /// Called on the main queue.
     var onUpdate: (@Sendable (HelperUpdate) -> Void)?
 
+    /// The model records each completed control tick here; the heartbeat renews leases only while
+    /// it is fresh (see `heartbeat`).
+    let controlProgress = ControlProgress(tickInterval: 1)
+
     init(socketPath: String = Constants.socketPath, clientName: String = "FanPilot") {
         self.socketPath = socketPath
         self.clientName = clientName
@@ -315,12 +319,18 @@ final class HelperClient: @unchecked Sendable {
     private func heartbeat() {
         guard let conn = connection else { return }
         do {
-            let beat = try exchange(conn, .heartbeat(ttl: leaseTTL()))
-            if beat.ok, case .heartbeat(let owned) = beat.body {
-                let lost = ownedExpected.subtracting(owned)
-                if !lost.isEmpty {
-                    ownedExpected.subtract(lost)
-                    publish(.lostOwnership(lost.sorted()))
+            // This runs on the client's queue, not the main thread. If the control loop has stopped
+            // completing ticks (a wedged main thread), renewing here would keep its last targets
+            // alive indefinitely. Skip the renewal and let the leases lapse: the helper then treats
+            // the fans as involuntarily lost (guard at maximum while warm, park or release when cool).
+            if controlProgress.allowsLeaseRenewal(now: ProcessInfo.processInfo.systemUptime) {
+                let beat = try exchange(conn, .heartbeat(ttl: leaseTTL()))
+                if beat.ok, case .heartbeat(let owned) = beat.body {
+                    let lost = ownedExpected.subtracting(owned)
+                    if !lost.isEmpty {
+                        ownedExpected.subtract(lost)
+                        publish(.lostOwnership(lost.sorted()))
+                    }
                 }
             }
             let status = try exchange(conn, .status)

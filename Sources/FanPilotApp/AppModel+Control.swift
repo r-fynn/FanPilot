@@ -141,7 +141,8 @@ extension AppModel {
     /// meanwhile no longer applies, so send the intent again now.
     func fanModesChanged(from old: [Int: Int], to new: [Int: Int]) {
         var any = false
-        for (fan, mode) in new where old[fan] == FanStatus.idleStopMode && mode != FanStatus.idleStopMode {
+        for (fan, mode) in new where old[fan] == FanStatus.idleStopMode && mode != FanStatus.idleStopMode
+            && mode != FanReading.unknownMode {
             clearCommandFailures(fan: fan)
             controller.markNeedsResend(fan: fan)
             any = true
@@ -220,6 +221,7 @@ extension AppModel {
         controller.reset()
         // Prime the power reader afresh: the next sample then covers a short interval, not the whole gap.
         socPower = nil
+        lastPowerReadAt = nil
         _ = socReader?.sample()
         lastPowerSampleAt = ProcessInfo.processInfo.systemUptime
         manualCommandSince.removeAll()
@@ -228,11 +230,24 @@ extension AppModel {
 
     // MARK: Controller
 
-    /// Reads SoC power at most every 0.8 s; between reads the last sample stays.
+    /// Reads SoC power at most every 0.8 s; between reads the last sample stays, but only for
+    /// `PowerFreshness.maxAge`: after that a failing reader yields nil rather than a frozen value.
     private func samplePower(now: TimeInterval) {
         guard let socReader, now - lastPowerSampleAt >= 0.8 else { return }
         lastPowerSampleAt = now
-        if let sample = socReader.sample(), sample.socW.isFinite { socPower = sample }
+        if let sample = socReader.sample(), sample.socW.isFinite {
+            socPower = sample
+            lastPowerReadAt = now
+        } else if socPower != nil, freshPower(now: now) == nil {
+            socPower = nil      // the UI, history and CSV stop showing a stale number too
+        }
+    }
+
+    /// The power input for the controller: nil once the last successful read is too old, which
+    /// makes the power engines reset instead of acting on a stale load.
+    private func freshPower(now: TimeInterval) -> SoCPowerSample? {
+        PowerFreshness.usable(socPower, readAt: lastPowerReadAt, now: now,
+                              updateInterval: Double(settings.updateIntervalSecs))
     }
 
     func startControlTimer() {
@@ -273,8 +288,12 @@ extension AppModel {
 
         let controllable = helper.controllableFans
         let inputs = infos.map { info -> FanInput in
-            var input = FanInput(info: info, reading: fanReading(info.index))
+            let reading = fanReading(info.index)
+            var input = FanInput(info: info, reading: reading)
             input.canControl = controllable.contains(info.index)
+            // An unreadable mode may be macOS's idle stop: treated like it (no new takeover; a fan
+            // already followed stays followed). The helper refuses such a takeover anyway.
+            if reading?.isModeKnown == false { input.idleStopped = true }
             return input
         }
 
@@ -285,7 +304,9 @@ extension AppModel {
 
         samplePower(now: now)
         let output = controller.update(policy: settings.policy, fans: inputs, temps: inputsTemps,
-                                       powerSource: powerSource, powerW: socPower?.socW, now: now)
+                                       powerSource: powerSource, powerW: freshPower(now: now)?.socW, now: now)
+        // The helper client renews leases only while ticks keep completing (`HelperClient.heartbeat`).
+        client.controlProgress.record(now: now)
 
         // While the helper's failsafe is active it refuses speed commands, so none are sent. The
         // controller keeps running on purpose: if it were wiped instead, a claim the helper still holds
@@ -298,6 +319,14 @@ extension AppModel {
                 if case .rpm = directive.command { controller.markNeedsResend(fan: directive.fanIndex) }
             }
             directives = directives.filter { $0.command == .auto }
+        }
+
+        // A refused fan waits out its backoff (`scheduleRetry`): a changed ramp step or the periodic
+        // refresh must not send it early. The retry re-flags the fan, so the latest intent goes out
+        // when the backoff ends. `auto` is never held back.
+        directives = directives.filter { directive in
+            guard case .rpm = directive.command, retryWork[directive.fanIndex] != nil else { return true }
+            return false
         }
 
         let commands = directives.map { (fan: $0.fanIndex, command: $0.command) }

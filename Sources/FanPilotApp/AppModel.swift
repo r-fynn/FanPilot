@@ -112,6 +112,8 @@ final class AppModel: ObservableObject {
     /// nil where IOReport is unavailable: the power feedforward then simply has no input.
     let socReader = SoCPowerReader()
     var lastPowerSampleAt: TimeInterval = 0
+    /// Uptime of the last SUCCESSFUL power read; `socPower` older than `PowerFreshness.maxAge` is not used.
+    var lastPowerReadAt: TimeInterval?
     let notifier = Notifier()
     let logger = CSVLogger()
     /// The last hour of temperatures, fan speed and power (main window strip) and today's totals.
