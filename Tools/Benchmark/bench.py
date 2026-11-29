@@ -276,8 +276,9 @@ class Sampler(threading.Thread):
             self.fs_since = None
             return
         self.fs_since = self.fs_since or now
-        if not self.problem and now - self.fs_since > FAILSAFE_ABORT_S:
-            self.problem = f"failsafe active for more than {FAILSAFE_ABORT_S:.0f} s"
+        if not self.problem and now - self.fs_since >= FAILSAFE_ABORT_S:
+            self.problem = (f"failsafe active for {FAILSAFE_ABORT_S:.0f} s" if FAILSAFE_ABORT_S > 0
+                            else "failsafe tripped")
 
     def check_unheld(self, fans, failsafe, now):
         """macOS arm: a fan in manual mode (not the failsafe's) for 3 samples in a row means someone holds it."""
@@ -2095,6 +2096,8 @@ def parse_args(argv=None):
     p.add_argument("--compare-batt-tol", type=float, default=1.0, help="compare: battery must be <= its start reference + this C")
     p.add_argument("--compare-cooldown-max", type=float, default=900, help="compare: max cooldown seconds before each run")
     p.add_argument("--batt-ref", type=float, help="compare: battery reference C (default: read when the run starts)")
+    p.add_argument("--failsafe-abort-s", type=float, default=FAILSAFE_ABORT_S,
+                   help="compare: abort an arm once the failsafe has been active this long (0 = on the first trip)")
     p.add_argument("--room-c", type=float, help="compare: room temperature in C, recorded in the report")
     p.add_argument("--prefill-chars", type=int, default=24000, help="compare: long-prompt size in characters (~4 chars/token)")
     p.add_argument("--app-path", default="/Applications/FanPilot.app")
@@ -2116,6 +2119,8 @@ def confirm(args):
 
 def main():
     args = parse_args()
+    global FAILSAFE_ABORT_S
+    FAILSAFE_ABORT_S = args.failsafe_abort_s
     if args.self_test:
         return self_test()
     if args.list_models:
