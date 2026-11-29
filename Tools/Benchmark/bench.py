@@ -1128,10 +1128,22 @@ SETTINGS_KEY = "fanpilot.settings.v1"  # Constants.settingsDefaultsKey: JSON byt
 CHIP_LIMIT_C = 80.0
 COMPARE_BATT_C = 33.0  # battery longevity goal for --compare (BATT_LIMIT_C above is the older 35 C verdict limit)
 # (phase, minutes at --compare-minutes 32, kind); lengths scale with --compare-minutes
-COMPARE_PHASES = [("cold", 2, "load"), ("prefill", 2, "prefill"), ("chat", 10, "chat"),
-                  ("sustained", 10, "duty"), ("idle", 5, "idle"), ("burst", 3, "load")]
+COMPARE_PHASES = [("cold", 2, "cold"), ("prefill", 2, "prefill"), ("chat", 10, "chat"),
+                  ("sustained", 10, "duty"), ("idle", 5, "idle"), ("burst", 3, "burst")]
 COMPARE_BASE_MIN = sum(p[1] for p in COMPARE_PHASES)
-CHAT_KINDS = {"short": (400, 128), "medium": (3000, 384)}  # prompt chars, n_predict
+PAUSE_FLOOR = 1.0       # pause scale for short runs: 1 = pauses never shrink (requests do not either; a short run just has fewer of them)
+SUSTAINED_DUTY = 0.42   # sustained phase: rest busy*(1-d)/d after each request
+DUTY_WINDOW_S = 60.0    # --max-duty is checked over this rolling window
+# estimates for the dry-run plan only (4B-class model): request seconds per kind, SoC W idle / busy
+REQ_EST_S = {"short": 3.0, "medium": 9.0, "load": 15.0, "prefill": 12.0}
+EST_IDLE_W, EST_BUSY_W = 3.0, 35.0
+
+
+def req_kinds(args):
+    """request kind -> (prompt chars, n_predict)"""
+    return {"short": (400, 128), "medium": (3000, 384), "load": (6500, args.n_predict), "prefill": (args.prefill_chars, 32)}
+
+
 COMPARE_SAMPLE_FIELDS = SAMPLE_FIELDS + ["arm", "phase", "failsafe"]
 COMPARE_REQUEST_FIELDS = REQUEST_FIELDS + ["arm", "phase"]
 BUILTIN_ARMS = ("smart", "macos")
@@ -1251,7 +1263,10 @@ def read_policy_file(path):
 
 
 def resolve_arms(args):
-    """[(name, kind, policy or None)] in run order, repeated --repeat times (interleaved ABAB)."""
+    """[(name, kind, policy or None)] in run order. FanPilot ('app') arms run first, interleaved ABAB for --repeat N,
+    then the macos arms: a FanPilot arm never follows a macos arm (macOS idle-stops the fans while it cools the
+    machine, and FanPilot never takes over an idle-stopped fan). Trade-off: arm is confounded with time of
+    day/ambient drift (macos always runs last), so compare only runs made in stable room conditions."""
     extra = {}
     for spec in args.compare_settings or []:
         for p in spec.split(","):
@@ -1270,7 +1285,8 @@ def resolve_arms(args):
             raise SystemExit(f"unknown arm '{n}' (use smart, macos, or a --compare-settings file stem: {sorted(extra)})")
     if not arms or len({a[0] for a in arms}) != len(arms):
         raise SystemExit("--arms needs at least one arm, each name once (use --repeat for repeats)")
-    return arms * max(1, args.repeat)
+    n = max(1, args.repeat)
+    return [a for a in arms if a[1] == "app"] * n + [a for a in arms if a[1] == "system"] * n
 
 
 # --- workload
@@ -1280,26 +1296,100 @@ def phase_plan(minutes):
     return [(n, m * 60.0 * k, kind) for n, m, kind in COMPARE_PHASES]
 
 
+def pause_scale(minutes):
+    return min(1.0, max(PAUSE_FLOOR, minutes / COMPARE_BASE_MIN))
+
+
 def chat_script(seed, total_s, minutes):
-    """Pre-drawn (kind, pause_after_s) list: identical for every arm. Pauses 5-60 s, scaled down (floor 0.25)
-    for short smoke runs."""
+    """Pre-drawn (kind, pause_after_s) list: identical for every arm. Pauses 5-60 s (scaled by pause_scale)."""
     rng = random.Random(seed)
-    ps = min(1.0, max(0.25, minutes / COMPARE_BASE_MIN))
+    ps = pause_scale(minutes)
     lo, hi = 5 * ps, 60 * ps
     return [("short" if rng.random() < 0.6 else "medium", rng.uniform(lo, hi)) for _ in range(int(total_s / lo) + 2)]
 
 
-def run_chat(args, t0, deadline, stop, script, reqs):
-    prompts = {k: build_prompt(c) for k, (c, _) in CHAT_KINDS.items()}
-    fails = 0
-    for kind, pause in script:
+def phase_script(name, secs, minutes, seed):
+    """Seeded [(request kind, pause, duty)] for a phase, identical for every arm. duty None: rest `pause` s after the
+    request; else rest busy*(1-duty)/duty*pause (pause = jitter factor). Surplus items are never reached."""
+    rng = random.Random(f"{seed}:{name}")
+    ps, out, t = pause_scale(minutes), [], 0.0
+    if name == "chat":
+        return [(k, p, None) for k, p in chat_script(seed, secs, minutes)]
+    while t < secs * 1.5 + 60:
+        if name == "cold":      # a few requests, 10-30 s apart
+            items = [("medium", rng.uniform(10, 30) * ps, None)]
+        elif name == "prefill":  # one long prompt at a time, 20-40 s apart
+            items = [("prefill", rng.uniform(20, 40) * ps, None)]
+        elif name == "sustained":  # duty-capped load
+            items = [("load", rng.uniform(0.7, 1.3), SUSTAINED_DUTY)]
+        elif name == "burst":   # 3-4 back-to-back requests, then 45-75 s of quiet
+            n = rng.choice((3, 4))
+            items = [("medium", 0.0, None)] * (n - 1) + [("medium", rng.uniform(45, 75) * ps, None)]
+        else:
+            return []
+        out += items
+        t += sum(REQ_EST_S[k] + (p if d is None else REQ_EST_S[k] * (1 - d) / d * p) for k, p, d in items)
+    return out
+
+
+def busy_fraction(reqs, now, window=DUTY_WINDOW_S):
+    """Fraction of the last `window` s spent inside requests (records need start/end epoch seconds)."""
+    lo = now - window
+    return sum(max(0.0, min(r["end"], now) - max(r["start"], lo)) for r in reqs if r.get("end")) / window
+
+
+def guard_wait(reqs, now, max_duty, window=DUTY_WINDOW_S):
+    """Seconds to rest before the next request so the rolling busy fraction is <= max_duty (0 if it already is)."""
+    w = 0.0
+    while w < window and busy_fraction(reqs, now + w, window) > max_duty + 1e-9:
+        w += 0.5
+    return w
+
+
+def simulate_plan(args):
+    """Expected (phase, secs, busy fraction, avg SoC W) per phase, using REQ_EST_S durations and the duty guard.
+    The final entry is the whole run."""
+    now, reqs, out, tot_busy = 0.0, [], [], 0.0
+    for name, secs, _ in phase_plan(args.compare_minutes):
+        end, busy0 = now + secs, sum(r["end"] - r["start"] for r in reqs)
+        for kind, pause, duty in phase_script(name, secs, args.compare_minutes, args.seed):
+            now += guard_wait(reqs, now, args.max_duty)
+            if now >= end:
+                break
+            b = REQ_EST_S[kind]
+            reqs.append({"start": now, "end": now + b})
+            now += b + (pause if duty is None else b * (1 - duty) / duty * pause)
+        now = end
+        busy = sum(max(0.0, min(r["end"], end) - r["start"]) for r in reqs) - busy0
+        busy = min(busy, secs)
+        tot_busy += busy
+        out.append((name, secs, busy / secs, EST_IDLE_W + (EST_BUSY_W - EST_IDLE_W) * busy / secs))
+    tot = sum(o[1] for o in out)
+    return out + [("total", tot, tot_busy / tot, EST_IDLE_W + (EST_BUSY_W - EST_IDLE_W) * tot_busy / tot)]
+
+
+def run_script(args, t0, deadline, stop, script, reqs, stats):
+    """Run a phase script. Before every request the duty guard rests while the measured busy fraction over the
+    last DUTY_WINDOW_S exceeds --max-duty (rest time added to stats['guard_s'])."""
+    kinds, prompts, fails = req_kinds(args), {}, 0
+    for kind, pause, duty in script:
+        while True:
+            w = guard_wait(reqs, time.time(), args.max_duty)
+            if w <= 0 or time.time() >= deadline or (stop and stop()):
+                break
+            log(f"duty guard: busy fraction over {DUTY_WINDOW_S:.0f} s above {args.max_duty:g}; resting {w:.0f} s")
+            t = time.time()
+            rest_for(w, deadline, stop, lambda: 1.0, 1.0)
+            stats["guard_s"] = stats.get("guard_s", 0.0) + time.time() - t
         if time.time() >= deadline or (stop and stop()):
             break
+        chars, npred = kinds[kind]
+        if chars not in prompts:
+            prompts[chars] = build_prompt(chars)
         start = time.time()
         rec = {"start": round(start, 3), "start_elapsed": round(start - t0, 3), "ok": 0}
         try:
-            tm = post_completion(args.url, args.model, prompts[kind], CHAT_KINDS[kind][1], args.seed,
-                                 args.request_timeout)["timings"]
+            tm = post_completion(args.url, args.model, prompts[chars], npred, args.seed, args.request_timeout)["timings"]
             rec.update(ok=1, prompt_n=tm.get("prompt_n"), prompt_tps=tm.get("prompt_per_second"),
                        predicted_n=tm.get("predicted_n"), predicted_tps=tm.get("predicted_per_second"))
             fails = 0
@@ -1311,30 +1401,24 @@ def run_chat(args, t0, deadline, stop, script, reqs):
         reqs.append(rec)
         if fails >= 5:
             raise RuntimeError("5 consecutive request failures; aborting")
-        rest_for(pause if not fails else 1, deadline, stop, lambda: 1.0, 1.0)
+        rest = 1 if fails else (pause if duty is None else (rec["end"] - start) * (1 - duty) / duty * pause)
+        rest_for(rest, deadline, stop, lambda: 1.0, 1.0)
 
 
-def run_schedule(args, sampler, arm, t0, reqs, bounds):
+def run_schedule(args, sampler, arm, t0, reqs, bounds, stats):
     stop = lambda: sampler.problem
-    plan = phase_plan(args.compare_minutes)
-    big = argparse.Namespace(**{**vars(args), "n_predict": 32})
-    for name, secs, kind in plan:
+    for name, secs, _kind in phase_plan(args.compare_minutes):
         if stop():
             break
         sampler.tag = {"arm": arm, "phase": name}
         start = time.time()
         end = start + secs
-        log(f"[{arm}] phase {name} ({kind}) for {secs:.0f}s")
-        if kind == "idle":
+        log(f"[{arm}] phase {name} for {secs:.0f}s")
+        if name == "idle":
             rest_for(secs, end, stop, lambda: 1.0, 1.0)
-        elif kind == "load":
-            run_load(args, t0, end, stop=stop, reqs=reqs)
-        elif kind == "prefill":
-            run_load(big, t0, end, stop=stop, reqs=reqs, prompt=build_prompt(args.prefill_chars))
-        elif kind == "duty":
-            run_load(args, t0, end, stop=stop, duty=lambda: 0.5, reqs=reqs)
-        elif kind == "chat":
-            run_chat(args, t0, end, stop, chat_script(args.seed, secs, args.compare_minutes), reqs)
+        else:
+            run_script(args, t0, end, stop, phase_script(name, secs, args.compare_minutes, args.seed), reqs, stats)
+            rest_for(max(0.0, end - time.time()), end, stop, lambda: 1.0, 1.0)  # a phase always lasts its full length
         bounds.append({"arm": arm, "phase": name, "start_elapsed": round(start - t0, 1),
                        "end_elapsed": round(time.time() - t0, 1)})
     sampler.tag = {"arm": arm, "phase": ""}
@@ -1450,7 +1534,7 @@ METRIC_ROWS = [
     ("prompt tokens/min", "prompt_tok_per_min", 0), ("requests/min", "req_per_min", 2),
     ("mean gen tok/s in requests", "gen_tps_mean", 1), ("requests failed", "req_failed", 0),
     ("failsafe trips", "failsafe_trips", 0), ("failsafe s active", "failsafe_s", 0),
-    ("start chip C", "start_chip_c", 1), ("start battery C", "start_batt_c", 1), ("cooldown s", "cooldown_s", 0),
+    ("duty-guard rest s", "duty_guard_s", 0), ("start chip C", "start_chip_c", 1), ("start battery C", "start_batt_c", 1), ("cooldown s", "cooldown_s", 0),
     ("duration s", "duration_s", 0),
 ]
 FAN_ROWS = [("s at >=90% max RPM", "s_ge90", 0), ("mean RPM", "rpm_mean", 0), ("revolutions", "revs", 0),
@@ -1484,10 +1568,12 @@ def write_compare(outdir, results, args, arms_info=None):
     nf = max([r["metrics"].get("fans", 0) for r in results] or [0])
     L = ["# FanPilot policy comparison", "",
          f"Model `{args.model}`; arms {', '.join(dict.fromkeys(r['arm'] for r in results))}; "
-         f"{args.compare_minutes:g} min workload per run, repeat {args.repeat} (interleaved order); "
+         f"{args.compare_minutes:g} min workload per run, repeat {args.repeat} (FanPilot arms first, macos arms last); "
          f"seed {args.seed}; n_predict {args.n_predict}.",
-         "Workload per run (scaled): cold start, long-prompt prefill burst, chat-like traffic (seeded pauses 5-60 s), "
-         "sustained ~50 % duty, idle, final burst. Phase boundaries: `phases-compare.csv` and the `phase` column of the samples.",
+         "Workload per run (scaled; realistic use with pauses, never back to back for a whole phase): cold start (a few requests, "
+         "10-30 s apart), long-prompt prefill (one prompt every 20-40 s), chat-like traffic (seeded pauses 5-60 s), sustained "
+         f"~{SUSTAINED_DUTY * 100:.0f} % duty, idle, bursts of 3-4 back-to-back requests then 45-75 s quiet; rolling "
+         f"{DUTY_WINDOW_S:.0f} s busy fraction capped at {args.max_duty:g} (--max-duty). Phase boundaries: `phases-compare.csv` and the `phase` column of the samples.",
          "", f"Room temperature: {args.room_c:g} C (entered with --room-c)." if args.room_c is not None else
          "**Room temperature not recorded** (pass `--room-c`). Ambient is not controlled by this tool and shifts every temperature "
          "by about +1 C per +1 C of room temperature, so compare only runs made in the same room conditions.", "",
@@ -1507,6 +1593,8 @@ def write_compare(outdir, results, args, arms_info=None):
         "-" if c[1]["metrics"].get("chip_peak") is None else ("yes" if c[1]["metrics"]["chip_peak"] <= CHIP_LIMIT_C else "NO") for c in cols) + " |")
     L.append("| battery goal met (peak <= 33) | " + " | ".join(
         "-" if c[1]["metrics"].get("batt_peak") is None else ("yes" if c[1]["metrics"]["batt_peak"] <= COMPARE_BATT_C else "NO") for c in cols) + " |")
+    L += ["", "## Start state", ""]
+    L += [f"- {r['label']}: {r.get('start_state', 'not reached')}" for r in results]
     bad = [(r["label"], r["problem"]) for r in results if not r["valid"]]
     L += ["", "## Validity", ""]
     L += [f"- {a}: ABORTED/INVALID: {p}" for a, p in bad] or ["- all runs completed without abort."]
@@ -1523,10 +1611,12 @@ def write_compare(outdir, results, args, arms_info=None):
     (outdir / "compare.md").write_text("\n".join(L) + "\n")
 
 
-def cool_match(ctl, args, batt_ref):
-    """Cool on macOS control until chip highest < --compare-start-temp and the battery is not above its
+def cool_match(ctl, args, batt_ref, release=True):
+    """Cool (releasing the fans to macOS first when `release`, i.e. the macos arm; a FanPilot arm cools under its own
+    control) until chip highest < --compare-start-temp and the battery is not above its
     reference + --compare-batt-tol, or --compare-cooldown-max. Returns (chip, battery, waited_s, timed_out)."""
-    ctl.auto()
+    if release:
+        ctl.auto()
     began = time.time()
     while True:
         try:
@@ -1562,24 +1652,72 @@ def wait_unheld(ctl, limit=60):
         time.sleep(2)
 
 
+FAN_MODE_NAMES = {0: "auto", 1: "manual", 3: "idle stop"}
+IDLE_STOP_MSG = "fans idle-stopped by macOS; FanPilot cannot take them over"
+
+
+class NotOwned(Exception):
+    pass
+
+
+def fan_owned(ctl, nfans):
+    """[bool per fan]: `fanpilotctl status` shows the fan Held 'yes' (manual) and not idle-stopped."""
+    own = {}
+    for ln in ctl.run("status").stdout.splitlines():
+        m = re.match(r"^\s*(\d+)\s", ln)
+        if m:
+            own[int(m.group(1))] = bool(re.search(r"\syes\b", ln)) and "idle" not in ln.lower()
+    return [own.get(i, False) for i in range(max(nfans, len(own)))]
+
+
+def wait_owned(ctl, nfans, limit):
+    """Block until every fan is owned by FanPilot; NotOwned after `limit` s (never warms the machine up)."""
+    end = time.time() + limit
+    while True:
+        own = fan_owned(ctl, nfans)
+        if own and all(own):
+            return
+        if time.time() >= end:
+            raise NotOwned(IDLE_STOP_MSG + " (not held: fan " + ", ".join(str(i) for i, o in enumerate(own) if not o) + ")")
+        log("waiting for FanPilot to own both fans (" + ", ".join("yes" if o else "no" for o in own) + ")")
+        time.sleep(min(2.0, max(0.2, end - time.time())))
+
+
+def start_state(ctl):
+    """One-line start state: fan modes/RPM, chip and battery temperatures."""
+    try:
+        fans = read_fans(ctl)
+        t = read_temps(ctl)
+        fs = "; ".join(f"fan {f.get('index')} {FAN_MODE_NAMES.get(f.get('mode'), 'mode ' + str(f.get('mode')))} "
+                       f"{fmt(f.get('actualRPM'), 0)} RPM" for f in fans)
+        return (f"{fs}; chip {fmt(t.get('highest'))} C, hot set {fmt(t.get('hotset'))} C, battery {fmt(t.get('battery_max'))} C")
+    except Exception as e:
+        return f"unavailable ({e})"
+
+
 def run_arm(ctl, app, arm, rep, label, variants, args, outdir, batt_ref, fan_max):
     name, kind, _ = arm
     res = {"arm": name, "rep": rep, "label": label, "valid": True, "problem": None, "metrics": {}}
     power = sampler = None
-    rows, reqs, bounds, t0 = [], [], [], time.time()
+    rows, reqs, bounds, t0, stats = [], [], [], time.time(), {}
     try:
-        log(f"=== arm {label}: switching to System control and cooling down")
-        if app.state != "system":
-            app.apply(variants["system"], "system")
-        ctl.auto()
-        wait_unheld(ctl)
+        if kind == "system":
+            log(f"=== arm {label}: switching to System control and cooling down")
+            if app.state != "system":
+                app.apply(variants["system"], "system")
+            ctl.auto()
+            wait_unheld(ctl)
+        else:
+            log(f"=== arm {label}: applying the arm's settings (quit app, defaults import, relaunch), then cooling down under them")
+            app.apply(variants[name], name)
+            wait_owned(ctl, len(fan_max), args.own_wait)
         wait_failsafe_clear(ctl, 300)
-        chip, batt, waited, tout = cool_match(ctl, args, batt_ref)
+        chip, batt, waited, tout = cool_match(ctl, args, batt_ref, release=kind == "system")
         res.update(start_chip_c=chip, start_batt_c=batt, cooldown_s=waited, cooldown_timeout=tout)
         res["metrics"].update(start_chip_c=chip, start_batt_c=batt, cooldown_s=waited)
-        if kind != "system":
-            log(f"=== arm {label}: applying settings and relaunching the app")
-            app.apply(variants[name], name)
+        if kind != "system":  # the fans may have been given back while cooling: still ours?
+            wait_owned(ctl, len(fan_max), args.own_wait)
+        res["start_state"] = start_state(ctl)
         power = PowerReader(ctl, args.sample_interval)
         power.start()
         t0 = time.time()
@@ -1588,12 +1726,16 @@ def run_arm(ctl, app, arm, rep, label, variants, args, outdir, batt_ref, fan_max
         sampler.tag = {"arm": name, "phase": ""}
         sampler.start()
         log(f"=== arm {label}: workload {args.compare_minutes:g} min (start chip {fmt(chip)} C, battery {fmt(batt)} C)")
-        run_schedule(args, sampler, name, t0, reqs, bounds)
+        run_schedule(args, sampler, name, t0, reqs, bounds, stats)
         if sampler.problem:
             res["problem"] = sampler.problem
     except KeyboardInterrupt:
         res["problem"] = "interrupted"
         raise
+    except NotOwned as e:
+        res["problem"] = str(e)
+        res["start_state"] = start_state(ctl)
+        log(f"arm {label} INVALID: {res['problem']}")
     except Exception as e:
         res["problem"] = f"{type(e).__name__}: {e}"
         log(f"arm {label} aborted: {res['problem']}")
@@ -1617,6 +1759,7 @@ def run_arm(ctl, app, arm, rep, label, variants, args, outdir, batt_ref, fan_max
             for b in bounds:
                 w.writerow({**b, "rep": rep})
         res["metrics"].update(score_run(rows, reqs, fan_max, args.sample_interval))
+        res["metrics"]["duty_guard_s"] = round(stats.get("guard_s", 0.0), 1)
         res["valid"] = res["problem"] is None
     return res
 
@@ -1651,11 +1794,17 @@ def print_compare_plan(args, arms, orig=None, variants=None):
     hi = runs * (per + args.compare_cooldown_max + 60)
     print(f"Compare plan: model={args.model} url={args.url} ctl={args.ctl} app={args.app_path}")
     print(f"  runs in order: {', '.join(f'{a[0]}' for a in arms)} ({runs} runs, repeat {args.repeat})")
-    for n, m, kind in phase_plan(args.compare_minutes):
-        print(f"  phase {n:<10} {kind:<8} {m:6.0f}s")
-    print(f"  each run: macOS control + cooldown (chip < {args.compare_start_temp:g} C, battery <= reference + "
-          f"{args.compare_batt_tol:g} C, max {args.compare_cooldown_max:.0f}s), then the arm's settings are applied "
-          f"(quit app, defaults import, relaunch), then {args.compare_minutes:g} min workload")
+    print(f"  duty guard: rest when the busy fraction over the last {DUTY_WINDOW_S:.0f} s exceeds --max-duty {args.max_duty:g}")
+    print(f"  expected load per phase (estimates: request seconds {REQ_EST_S}, SoC {EST_IDLE_W:g} W idle / {EST_BUSY_W:g} W busy; "
+          f"the real figures depend on the model):")
+    for n, m, busy, w in simulate_plan(args):
+        print(f"  phase {n:<10} {m:6.0f}s  busy ~{busy * 100:3.0f} %  avg SoC ~{w:4.1f} W")
+    print(f"  order: FanPilot arms first (ABAB for --repeat), macos arms last; a FanPilot arm never follows a macos arm")
+    print(f"  each FanPilot run: the arm's settings are applied (quit app, defaults import, relaunch), then cooldown under them "
+          f"(chip < {args.compare_start_temp:g} C, battery <= reference + {args.compare_batt_tol:g} C, max {args.compare_cooldown_max:.0f}s); "
+          f"both fans must be held by FanPilot (wait up to --own-wait {args.own_wait:g}s, else the run is INVALID: fans idle-stopped by macOS), "
+          f"then {args.compare_minutes:g} min workload")
+    print(f"  each macos run: app on System, fans released, cooldown, then {args.compare_minutes:g} min workload")
     print(f"  the bench never holds or sets fans in any arm; app settings are restored at the end (backup in the run folder)")
     print(f"Estimated wall time: {fmt_dur(lo)} (instant cooldowns) to {fmt_dur(hi)} (every cooldown times out)")
     for k, s in (variants or {}).items():
@@ -2003,12 +2152,21 @@ def self_test():
         pf = Path(td) / "prev.json"
         pf.write_text(json.dumps({"perFan": [{"mode": "curve"}], "curve": {"points": []}}))
         ar = resolve_arms(parse_args(["--arms", "smart,macos,prev", "--compare-settings", str(pf), "--repeat", "2"]))
-        assert [a[0] for a in ar] == ["smart", "macos", "prev"] * 2 and ar[2][2]["perFan"], ar
+        assert [a[0] for a in ar] == ["smart", "prev", "smart", "prev", "macos", "macos"] and ar[1][2]["perFan"], ar
+        # duty guard and the expected-load plan
+        rq = [{"start": 100.0, "end": 130.0}]
+        assert abs(busy_fraction(rq, 160.0) - 0.5) < 1e-9 and guard_wait(rq, 160.0, 0.5) == 0
+        assert 0 < guard_wait(rq, 160.0, 0.25) <= 60 and guard_wait(rq, 190.0, 0.5) == 0
+        sim = simulate_plan(parse_args(["--compare-minutes", "32"]))
+        assert [x[0] for x in sim] == ["cold", "prefill", "chat", "sustained", "idle", "burst", "total"], sim
+        assert all(0 <= x[2] <= 0.5 + 0.05 for x in sim) and 0.1 < sim[-1][2] < 0.45, sim
+        assert phase_script("cold", 120, 32, 42) == phase_script("cold", 120, 32, 42)
+        assert phase_script("burst", 180, 32, 42)[0][1] == 0.0 and phase_script("idle", 60, 32, 42) == []
 
         class FakeApp(AppControl):
             def __init__(self, plist_):
                 super().__init__("/Applications/Fake.app", "Fake", wait=2)
-                self.domain, self.running, self.cmds = plist_, True, []
+                self.domain, self.running, self.cmds, self.holds = plist_, True, [], True
             def sh(self, *cmd, timeout=30):
                 self.cmds.append(cmd[0])
                 ok = subprocess.CompletedProcess(cmd, 0, "", "")
@@ -2016,8 +2174,12 @@ def self_test():
                     return subprocess.CompletedProcess(cmd, 0 if self.running else 1, "", "")
                 if cmd[0] == "osascript":
                     self.running = False
+                    (Path(td) / "held_by_app").unlink(missing_ok=True)
                 elif cmd[0] == "open":
                     self.running = True
+                    st = json.loads(self.domain[SETTINGS_KEY])
+                    if self.holds and any(f["mode"] != "auto" for f in st["policy"]["perFan"]):
+                        (Path(td) / "held_by_app").write_text("1")
                 elif cmd[:2] == ("defaults", "export"):
                     Path(cmd[3]).write_bytes(plistlib.dumps(self.domain))
                 elif cmd[:2] == ("defaults", "import"):
@@ -2041,6 +2203,17 @@ def self_test():
         with open(o6 / "samples-compare-macos-r1.csv") as f:
             srow = list(csv.DictReader(f))
         assert {r["phase"] for r in srow} >= {"cold", "chat"} and srow[0]["arm"] == "macos", srow[0]
+        assert "## Start state" in cmd_md and "- smart: fan 0 " in cmd_md and "- macos: fan 0 " in cmd_md, cmd_md
+        # a FanPilot arm whose fans never become FanPilot's is INVALID and the workload never starts
+        fapp2 = FakeApp(plist)
+        fapp2.holds = False
+        (Path(td) / "held_by_app").unlink(missing_ok=True)
+        o7 = Path(td) / "o7"
+        r7 = run_compare(parse_args(base + ["--compare", "--arms", "smart", "--compare-minutes", "0.4", "--own-wait", "1",
+                                            "--out", str(o7)]), fapp2)
+        assert len(r7) == 1 and not r7[0]["valid"] and "idle-stopped" in r7[0]["problem"] and not r7[0]["metrics"].get("tokens"), r7
+        assert "INVALID" in (o7 / "compare.md").read_text() or "idle-stopped" in (o7 / "compare.md").read_text()
+        assert fapp2.domain == plist
         assert (Path(td) / "mode").read_text() == "auto"
     srv.shutdown()
     print("SELF-TEST PASSED")
@@ -2090,12 +2263,16 @@ def parse_args(argv=None):
                    help="compare arms in order: smart (app, saved settings), macos (app on System), or --compare-settings file stems")
     p.add_argument("--compare-settings", action="append", metavar="PATH",
                    help="saved-policy JSON (settings, bare policy or plist export) as an extra app arm named after the file stem; repeatable")
-    p.add_argument("--repeat", type=int, default=1, help="compare: run the arm list this many times, interleaved (ABAB)")
+    p.add_argument("--repeat", type=int, default=1, help="compare: run each arm this many times (FanPilot arms interleaved ABAB first, then macos)")
     p.add_argument("--compare-minutes", type=float, default=32, help="compare: workload minutes per run (phases scale)")
     p.add_argument("--compare-start-temp", type=float, default=55, help="compare: cool to chip highest below this C")
     p.add_argument("--compare-batt-tol", type=float, default=1.0, help="compare: battery must be <= its start reference + this C")
     p.add_argument("--compare-cooldown-max", type=float, default=900, help="compare: max cooldown seconds before each run")
     p.add_argument("--batt-ref", type=float, help="compare: battery reference C (default: read when the run starts)")
+    p.add_argument("--max-duty", type=float, default=0.5,
+                   help="compare: rest the load whenever the busy fraction over the last 60 s exceeds this")
+    p.add_argument("--own-wait", type=float, default=120,
+                   help="compare: FanPilot arms wait this long for both fans to be held by FanPilot, else the run is INVALID")
     p.add_argument("--failsafe-abort-s", type=float, default=FAILSAFE_ABORT_S,
                    help="compare: abort an arm once the failsafe has been active this long (0 = on the first trip)")
     p.add_argument("--room-c", type=float, help="compare: room temperature in C, recorded in the report")
