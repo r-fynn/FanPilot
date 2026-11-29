@@ -6,9 +6,13 @@ records temperatures, fan RPM, power and tokens/s. Python 3 stdlib only.
 See README.md.
 """
 import argparse
+import copy
 import csv
 import json
+import math
 import os
+import plistlib
+import random
 import re
 import signal
 import statistics
@@ -33,6 +37,7 @@ MISMATCH_SAMPLES = 3  # consecutive bad samples before a config is aborted
 THERMAL_FILE = Path.home() / ".config/llm-stack/thermal.json"
 THERMAL_DEFAULTS = (90.0, 100.0)
 CEILING_ABORT_S = 120.0  # at or above the ceiling this long aborts the config
+FAILSAFE_ABORT_S = 120.0  # compare mode: failsafe active this long aborts the arm
 
 
 def thermal_limits(path=None):
@@ -45,7 +50,7 @@ def thermal_limits(path=None):
         return THERMAL_DEFAULTS
 HELD_MSG = "Set FanPilot to System (or quit the app) before benchmarking"
 
-SAMPLE_FIELDS = ["t", "elapsed", "hotset", "highestCPU", "averageCPU", "gpu_max", "battery_max",
+SAMPLE_FIELDS = ["t", "elapsed", "hotset", "highest", "highestCPU", "averageCPU", "gpu_max", "battery_max",
                  "TCMb", "TVD0", "fan_rpm_mean", "fan_pct_mean", "fan_rpms", "fan_modes",
                  "soc", "cpu", "gpu", "ane", "dram", "system"]
 REQUEST_FIELDS = ["start", "end", "start_elapsed", "ok", "prompt_n", "prompt_tps", "predicted_n",
@@ -89,7 +94,7 @@ def read_temps(ctl):
         v = [s["celsius"] for s in sensors if s.get("area") == area]
         return max(v) if v else None
     bykey = {s.get("key"): s["celsius"] for s in sensors}
-    return {"hotset": agg.get("failsafeHotSet"), "highestCPU": agg.get("highestCPU"),
+    return {"hotset": agg.get("failsafeHotSet"), "highest": agg.get("highest"), "highestCPU": agg.get("highestCPU"),
             "averageCPU": agg.get("averageCPU"), "gpu_max": amax("gpu"), "battery_max": amax("battery"),
             "TCMb": bykey.get("TCMb"), "TVD0": bykey.get("TVD0")}
 
@@ -229,6 +234,9 @@ class Sampler(threading.Thread):
         self.expect = None  # {"cfg", "holder", "since"}: what the fans must be doing
         self.problem, self.bad = None, 0
         self.hot_since = None  # when the hot set first reached the shared ceiling
+        # compare mode: extra row columns, failsafe tracking, and "nobody may hold the fans" (macOS arm)
+        self.tag, self.track_failsafe, self.forbid_manual = {}, False, False
+        self.fs_since, self.manual_bad, self.began = None, 0, time.time()
 
     def set_expect(self, cfg, holder):
         self.bad, self.problem = 0, None
@@ -262,6 +270,22 @@ class Sampler(threading.Thread):
         if now - self.hot_since >= CEILING_ABORT_S:
             self.problem = f"thermal ceiling: hot set >= {ceiling:.0f} C for {CEILING_ABORT_S:.0f} s"
 
+    def note_failsafe(self, active, now):
+        """Abort the arm when the helper's failsafe stays active longer than FAILSAFE_ABORT_S."""
+        if not active:
+            self.fs_since = None
+            return
+        self.fs_since = self.fs_since or now
+        if not self.problem and now - self.fs_since > FAILSAFE_ABORT_S:
+            self.problem = f"failsafe active for more than {FAILSAFE_ABORT_S:.0f} s"
+
+    def check_unheld(self, fans, failsafe, now):
+        """macOS arm: a fan in manual mode (not the failsafe's) for 3 samples in a row means someone holds it."""
+        held = any(f.get("mode") == 1 for f in fans)
+        self.manual_bad = self.manual_bad + 1 if held and not failsafe and now - self.began > FAN_GRACE else 0
+        if self.manual_bad >= MISMATCH_SAMPLES and not self.problem:
+            self.problem = "a fan is held in manual mode during the macOS arm (the app or another tool took control)"
+
     def run(self):
         while not self.stop_ev.is_set():
             began = time.time()
@@ -279,12 +303,19 @@ class Sampler(threading.Thread):
                 row["fan_modes"] = ";".join(str(f.get("mode")) for f in fans)
                 self.verify(fans)
                 self.check_heat(row.get("hotset"))
+                if self.track_failsafe:
+                    fs = failsafe_active(self.ctl)
+                    row["failsafe"] = int(fs)
+                    self.note_failsafe(fs, began)
+                    if self.forbid_manual:
+                        self.check_unheld(fans, fs, began)
             except Exception as e:
                 log(f"fan read failed: {e}")
             p = self.power.get() if self.power else None
             if p:
                 for k in ("soc", "cpu", "gpu", "ane", "dram", "system"):
                     row[k] = p.get(k)
+            row.update(self.tag)
             self.rows.append(row)
             self.stop_ev.wait(max(0.0, self.interval - (time.time() - began)))
 
@@ -329,10 +360,10 @@ def rest_for(seconds, deadline, stop, duty, d0):
         time.sleep(min(0.5, until - time.time()))
 
 
-def run_load(args, t0, deadline, stop=None, duty=None, reqs=None):
+def run_load(args, t0, deadline, stop=None, duty=None, reqs=None, prompt=None):
     """Request loop (appends to `reqs` if given). `duty` (optional callable -> fraction in (0,1]) duty-cycles the load: after a request
     that took `busy` s the loop rests busy*(1-d)/d s. None or 1 means back-to-back requests."""
-    prompt = build_prompt()
+    prompt = prompt or build_prompt()
     reqs, fails = ([] if reqs is None else reqs), 0
     while time.time() < deadline and not (stop and stop()):
         start = time.time()
@@ -1089,6 +1120,602 @@ def run_map(args):
     return table
 
 
+# ---------------------------------------------------------------- policy comparison (--compare)
+
+APP_DOMAIN = "com.fanpilot.app"
+SETTINGS_KEY = "fanpilot.settings.v1"  # Constants.settingsDefaultsKey: JSON bytes of AppSettings
+CHIP_LIMIT_C = 80.0
+COMPARE_BATT_C = 33.0  # battery longevity goal for --compare (BATT_LIMIT_C above is the older 35 C verdict limit)
+# (phase, minutes at --compare-minutes 32, kind); lengths scale with --compare-minutes
+COMPARE_PHASES = [("cold", 2, "load"), ("prefill", 2, "prefill"), ("chat", 10, "chat"),
+                  ("sustained", 10, "duty"), ("idle", 5, "idle"), ("burst", 3, "load")]
+COMPARE_BASE_MIN = sum(p[1] for p in COMPARE_PHASES)
+CHAT_KINDS = {"short": (400, 128), "medium": (3000, 384)}  # prompt chars, n_predict
+COMPARE_SAMPLE_FIELDS = SAMPLE_FIELDS + ["arm", "phase", "failsafe"]
+COMPARE_REQUEST_FIELDS = REQUEST_FIELDS + ["arm", "phase"]
+BUILTIN_ARMS = ("smart", "macos")
+
+
+class AppControl:
+    """Quit / import settings / relaunch the FanPilot app. `sh` is the only place that runs commands."""
+
+    def __init__(self, app_path, name="FanPilot", wait=30.0):
+        self.app_path, self.name, self.wait = app_path, name, wait
+        self.state = None  # which variant is applied: "system", an arm name or None
+
+    def sh(self, *cmd, timeout=30):
+        return subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout)
+
+    def is_running(self):
+        return self.sh("pgrep", "-x", self.name).returncode == 0
+
+    def export(self, path):
+        r = self.sh("defaults", "export", APP_DOMAIN, str(path))
+        if r.returncode != 0:
+            raise RuntimeError(f"defaults export failed: {r.stderr.strip()}")
+        with open(path, "rb") as f:
+            return plistlib.load(f)
+
+    def quit(self):
+        """Quit through AppleScript (the app's own terminate path: it releases or parks the fans)."""
+        if not self.is_running():
+            return
+        self.sh("osascript", "-e", f'quit app "{self.name}"')
+        end = time.time() + self.wait
+        while self.is_running():
+            if time.time() > end:
+                raise RuntimeError(f"{self.name} did not quit within {self.wait:.0f} s")
+            time.sleep(0.5)
+        time.sleep(1.0)  # let the defaults write of the quitting app land before we import
+
+    def launch(self):
+        r = self.sh("open", "-a", self.app_path)
+        if r.returncode != 0:
+            raise RuntimeError(f"open -a {self.app_path} failed: {r.stderr.strip()}")
+        end = time.time() + self.wait
+        while not self.is_running():
+            if time.time() > end:
+                raise RuntimeError(f"{self.name} did not start within {self.wait:.0f} s")
+            time.sleep(0.5)
+
+    def apply(self, plist, state, relaunch=True):
+        """Quit the app, replace its defaults with `plist` (a full export), verify, relaunch."""
+        self.quit()
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "import.plist"
+            f.write_bytes(plistlib.dumps(plist))
+            r = self.sh("defaults", "import", APP_DOMAIN, str(f))
+            if r.returncode != 0:
+                raise RuntimeError(f"defaults import failed: {r.stderr.strip()}")
+            back = self.export(Path(td) / "verify.plist")
+        if settings_of(back) != settings_of(plist):
+            raise RuntimeError("settings read back after import differ from what was imported")
+        self.state = state
+        if relaunch:
+            self.launch()
+            time.sleep(3.0)  # first control tick
+
+
+def settings_of(plist):
+    return json.loads(bytes(plist[SETTINGS_KEY]))
+
+
+def with_settings(plist, settings):
+    out = dict(plist)
+    out[SETTINGS_KEY] = json.dumps(settings, sort_keys=True).encode()
+    return out
+
+
+def variant_settings(orig, kind, policy=None):
+    """Settings for an arm. kind 'system': every fan on System (the app releases the fans to macOS).
+    kind 'app': the (given or saved) policy with every fan on its temperature-driven mode, and
+    resumeOnLaunch on so the relaunched app applies it at once instead of starting on System."""
+    s = copy.deepcopy(orig)
+    if policy is not None:
+        s["policy"] = policy
+    fans = s["policy"].get("perFan") or []
+    if not fans:
+        raise ValueError("settings have no policy.perFan entries")
+    if kind == "system":
+        mode = "auto"
+    else:
+        modes = [f.get("mode") for f in fans if f.get("mode") not in (None, "auto")]
+        mode = modes[0] if modes else (s.get("lastMode") if s.get("lastMode") not in (None, "auto") else "curve")
+        s["resumeOnLaunch"] = True
+    for f in fans:
+        f["mode"] = mode
+    return s
+
+
+def describe_settings(s):
+    p = s["policy"]
+    return (f"fan modes={[f.get('mode') for f in p.get('perFan', [])]} resumeOnLaunch={s.get('resumeOnLaunch')} "
+            f"linkFans={p.get('linkFans')} curve={[(c['tempC'], c['percent']) for c in p.get('curve', {}).get('points', [])]}")
+
+
+def read_policy_file(path):
+    """A saved-policy JSON: a full settings object (has 'policy'), a bare policy (has 'perFan'),
+    or a plist export of the app domain. Returns the policy dict."""
+    raw = Path(path).read_bytes()
+    try:
+        d = plistlib.loads(raw)
+        d = settings_of(d) if isinstance(d, dict) and SETTINGS_KEY in d else d
+    except Exception:
+        d = json.loads(raw)
+    if isinstance(d, dict) and "policy" in d:
+        d = d["policy"]
+    if not (isinstance(d, dict) and d.get("perFan")):
+        raise SystemExit(f"{path}: not a settings or policy JSON (no policy.perFan)")
+    return d
+
+
+def resolve_arms(args):
+    """[(name, kind, policy or None)] in run order, repeated --repeat times (interleaved ABAB)."""
+    extra = {}
+    for spec in args.compare_settings or []:
+        for p in spec.split(","):
+            if p.strip():
+                extra[Path(p.strip()).stem] = read_policy_file(p.strip())
+    names = [a.strip() for a in args.arms.split(",") if a.strip()]
+    arms = []
+    for n in names:
+        if n == "smart":
+            arms.append((n, "app", None))
+        elif n == "macos":
+            arms.append((n, "system", None))
+        elif n in extra:
+            arms.append((n, "app", extra[n]))
+        else:
+            raise SystemExit(f"unknown arm '{n}' (use smart, macos, or a --compare-settings file stem: {sorted(extra)})")
+    if not arms or len({a[0] for a in arms}) != len(arms):
+        raise SystemExit("--arms needs at least one arm, each name once (use --repeat for repeats)")
+    return arms * max(1, args.repeat)
+
+
+# --- workload
+
+def phase_plan(minutes):
+    k = minutes / COMPARE_BASE_MIN
+    return [(n, m * 60.0 * k, kind) for n, m, kind in COMPARE_PHASES]
+
+
+def chat_script(seed, total_s, minutes):
+    """Pre-drawn (kind, pause_after_s) list: identical for every arm. Pauses 5-60 s, scaled down (floor 0.25)
+    for short smoke runs."""
+    rng = random.Random(seed)
+    ps = min(1.0, max(0.25, minutes / COMPARE_BASE_MIN))
+    lo, hi = 5 * ps, 60 * ps
+    return [("short" if rng.random() < 0.6 else "medium", rng.uniform(lo, hi)) for _ in range(int(total_s / lo) + 2)]
+
+
+def run_chat(args, t0, deadline, stop, script, reqs):
+    prompts = {k: build_prompt(c) for k, (c, _) in CHAT_KINDS.items()}
+    fails = 0
+    for kind, pause in script:
+        if time.time() >= deadline or (stop and stop()):
+            break
+        start = time.time()
+        rec = {"start": round(start, 3), "start_elapsed": round(start - t0, 3), "ok": 0}
+        try:
+            tm = post_completion(args.url, args.model, prompts[kind], CHAT_KINDS[kind][1], args.seed,
+                                 args.request_timeout)["timings"]
+            rec.update(ok=1, prompt_n=tm.get("prompt_n"), prompt_tps=tm.get("prompt_per_second"),
+                       predicted_n=tm.get("predicted_n"), predicted_tps=tm.get("predicted_per_second"))
+            fails = 0
+        except Exception as e:
+            rec["error"] = str(e)[:200]
+            fails += 1
+            log(f"request failed ({fails}): {e}")
+        rec["end"] = round(time.time(), 3)
+        reqs.append(rec)
+        if fails >= 5:
+            raise RuntimeError("5 consecutive request failures; aborting")
+        rest_for(pause if not fails else 1, deadline, stop, lambda: 1.0, 1.0)
+
+
+def run_schedule(args, sampler, arm, t0, reqs, bounds):
+    stop = lambda: sampler.problem
+    plan = phase_plan(args.compare_minutes)
+    big = argparse.Namespace(**{**vars(args), "n_predict": 32})
+    for name, secs, kind in plan:
+        if stop():
+            break
+        sampler.tag = {"arm": arm, "phase": name}
+        start = time.time()
+        end = start + secs
+        log(f"[{arm}] phase {name} ({kind}) for {secs:.0f}s")
+        if kind == "idle":
+            rest_for(secs, end, stop, lambda: 1.0, 1.0)
+        elif kind == "load":
+            run_load(args, t0, end, stop=stop, reqs=reqs)
+        elif kind == "prefill":
+            run_load(big, t0, end, stop=stop, reqs=reqs, prompt=build_prompt(args.prefill_chars))
+        elif kind == "duty":
+            run_load(args, t0, end, stop=stop, duty=lambda: 0.5, reqs=reqs)
+        elif kind == "chat":
+            run_chat(args, t0, end, stop, chat_script(args.seed, secs, args.compare_minutes), reqs)
+        bounds.append({"arm": arm, "phase": name, "start_elapsed": round(start - t0, 1),
+                       "end_elapsed": round(time.time() - t0, 1)})
+    sampler.tag = {"arm": arm, "phase": ""}
+
+
+# --- scoring
+
+def to_num(v):
+    try:
+        f = float(v)
+        return None if math.isnan(f) else f
+    except (TypeError, ValueError):
+        return None
+
+
+def load_csv_rows(path):
+    with open(path, newline="") as f:
+        return [{k: (v if k in ("fan_rpms", "fan_modes", "arm", "phase", "error") else to_num(v))
+                 for k, v in r.items()} for r in csv.DictReader(f)]
+
+
+def pctl(v, p):
+    v = sorted(_clean(v))
+    return v[max(0, math.ceil(p / 100.0 * len(v)) - 1)] if v else None
+
+
+def over_limit(vals, dts, limit):
+    pairs = [(v, dt) for v, dt in zip(vals, dts) if v is not None and v > limit]
+    return sum(dt for _, dt in pairs), sum((v - limit) * dt for v, dt in pairs)
+
+
+def _split(s, conv):
+    return [conv(x) for x in str(s or "").split(";") if x != ""]
+
+
+def count_transitions(seq):
+    return sum(1 for a, b in zip(seq, seq[1:]) if a != b)
+
+
+def fan_starts_stops(rpms, stop_below=100.0, spin_above=500.0):
+    """Starts (0 -> spinning) and stops with hysteresis, from a per-sample RPM list."""
+    state, starts, stops = None, 0, 0
+    for r in rpms:
+        new = "stopped" if r < stop_below else ("spinning" if r >= spin_above else state)
+        if state and new and new != state:
+            starts, stops = starts + (new == "spinning"), stops + (new == "stopped")
+        state = new or state
+    return starts, stops
+
+
+def score_run(rows, reqs, fan_max=None, interval=None, chip_limit=CHIP_LIMIT_C, batt_limit=COMPARE_BATT_C):
+    """All per-arm metrics from sample rows and request rows (numbers, not strings)."""
+    m = {"samples": len(rows)}
+    if not rows:
+        return m
+    ts = [r["t"] for r in rows]
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    iv = interval or (statistics.median(gaps) if gaps else 2.0)
+    dts = [min(g, 3 * iv) for g in gaps] + [iv]
+    m["duration_s"] = ts[-1] - ts[0] + iv
+    chip = [r.get("highest") if r.get("highest") is not None else r.get("highestCPU") for r in rows]
+    for key, vals, lim in (("chip", chip, chip_limit), ("hot", [r.get("hotset") for r in rows], chip_limit)):
+        m[f"{key}_peak"], m[f"{key}_p95"], m[f"{key}_mean"] = mx(vals), pctl(vals, 95), mean(vals)
+        m[f"{key}_s_over"], m[f"{key}_degs_over"] = over_limit(vals, dts, lim)
+    bat = [r.get("battery_max") for r in rows]
+    m["batt_peak"], m["batt_mean"] = mx(bat), mean(bat)
+    m["batt_s_over"], m["batt_degs_over"] = over_limit(bat, dts, batt_limit)
+    rp = [_split(r.get("fan_rpms"), float) for r in rows]
+    md = [_split(r.get("fan_modes"), int) for r in rows]
+    nf = max([len(x) for x in rp] or [0])
+    m["fans"] = nf
+    for i in range(nf):
+        col = [x[i] if i < len(x) else None for x in rp]
+        top = (fan_max[i] if fan_max and i < len(fan_max) else None) or mx(col) or 0
+        m[f"fan{i}_max_rpm"] = top
+        m[f"fan{i}_s_ge90"] = sum(dt for v, dt in zip(col, dts) if v is not None and top and v >= 0.9 * top)
+        m[f"fan{i}_rpm_mean"] = mean(col)
+        m[f"fan{i}_revs"] = sum(v * dt / 60.0 for v, dt in zip(col, dts) if v is not None)
+        m[f"fan{i}_starts"], m[f"fan{i}_stops"] = fan_starts_stops([v for v in col if v is not None])
+    m["mode_transitions"] = m["manual_transitions"] = 0
+    for i in range(nf):
+        seq = [x[i] for x in md if i < len(x)]
+        m["mode_transitions"] += count_transitions(seq)
+        m["manual_transitions"] += sum(1 for a, b in zip(seq, seq[1:]) if a != b and 1 in (a, b))
+    m["manual_s"] = sum(dt for x, dt in zip(md, dts) if 1 in x)
+    m["soc_w_mean"] = mean([r.get("soc") for r in rows])
+    fs = [r.get("failsafe") for r in rows]
+    if any(v is not None for v in fs):
+        m["failsafe_trips"] = sum(1 for a, b in zip([0] + fs[:-1], fs) if not a and b)
+        m["failsafe_s"] = sum(dt for v, dt in zip(fs, dts) if v)
+    ok = [r for r in reqs if to_num(r.get("ok"))]
+    mins = m["duration_s"] / 60.0
+    m["req_ok"], m["req_failed"] = len(ok), len(reqs) - len(ok)
+    m["tokens"] = sum(to_num(r.get("predicted_n")) or 0 for r in ok)
+    m["tok_per_min"] = m["tokens"] / mins
+    m["prompt_tok_per_min"] = sum(to_num(r.get("prompt_n")) or 0 for r in ok) / mins
+    m["req_per_min"] = len(ok) / mins
+    m["gen_tps_mean"] = mean([to_num(r.get("predicted_tps")) for r in ok])
+    return m
+
+
+METRIC_ROWS = [
+    ("chip highest peak C", "chip_peak", 1), ("chip highest p95 C", "chip_p95", 1), ("chip highest mean C", "chip_mean", 1),
+    ("chip s over 80 C", "chip_s_over", 0), ("chip degree-s over 80 C", "chip_degs_over", 0),
+    ("hot set peak C", "hot_peak", 1), ("hot set p95 C", "hot_p95", 1), ("hot set mean C", "hot_mean", 1),
+    ("hot set s over 80 C", "hot_s_over", 0), ("hot set degree-s over 80 C", "hot_degs_over", 0),
+    ("battery peak C", "batt_peak", 1), ("battery mean C", "batt_mean", 1),
+    ("battery s over 33 C", "batt_s_over", 0), ("battery degree-s over 33 C", "batt_degs_over", 0),
+    ("FANS", None, 0),
+    ("mode transitions (all fans)", "mode_transitions", 0), ("transitions into/out of manual", "manual_transitions", 0),
+    ("s any fan held (manual)", "manual_s", 0),
+    ("mean SoC W", "soc_w_mean", 1), ("tokens completed", "tokens", 0), ("tokens/min (incl. rests)", "tok_per_min", 1),
+    ("prompt tokens/min", "prompt_tok_per_min", 0), ("requests/min", "req_per_min", 2),
+    ("mean gen tok/s in requests", "gen_tps_mean", 1), ("requests failed", "req_failed", 0),
+    ("failsafe trips", "failsafe_trips", 0), ("failsafe s active", "failsafe_s", 0),
+    ("start chip C", "start_chip_c", 1), ("start battery C", "start_batt_c", 1), ("cooldown s", "cooldown_s", 0),
+    ("duration s", "duration_s", 0),
+]
+FAN_ROWS = [("s at >=90% max RPM", "s_ge90", 0), ("mean RPM", "rpm_mean", 0), ("revolutions", "revs", 0),
+            ("starts (0 -> spinning)", "starts", 0), ("stops", "stops", 0)]
+NO_MEAN = ("cooldown_timeout",)
+
+
+def run_cols(results):
+    out, seen = [], {}
+    for r in results:
+        seen[r["arm"]] = seen.get(r["arm"], 0) + 1
+    for r in results:
+        out.append((r["label"], r))
+    for arm in seen:
+        runs = [r for r in results if r["arm"] == arm and r["valid"]]
+        if seen[arm] > 1 and runs:
+            keys = {k for r in runs for k, v in r["metrics"].items() if _num(v)}
+            out.append((f"{arm} mean of {len(runs)}", {"metrics": {k: mean([r["metrics"].get(k) for r in runs]) for k in keys}}))
+    return out
+
+
+def write_compare(outdir, results, args, arms_info=None):
+    flat = []
+    for r in results:
+        row = {"arm": r["arm"], "rep": r["rep"], "valid": int(r["valid"]), "problem": r.get("problem") or ""}
+        row.update(r["metrics"])
+        flat.append(row)
+    fields = list(dict.fromkeys(k for row in flat for k in row))
+    write_csv(outdir / "compare.csv", fields, flat)
+    cols = run_cols(results)
+    nf = max([r["metrics"].get("fans", 0) for r in results] or [0])
+    L = ["# FanPilot policy comparison", "",
+         f"Model `{args.model}`; arms {', '.join(dict.fromkeys(r['arm'] for r in results))}; "
+         f"{args.compare_minutes:g} min workload per run, repeat {args.repeat} (interleaved order); "
+         f"seed {args.seed}; n_predict {args.n_predict}.",
+         "Workload per run (scaled): cold start, long-prompt prefill burst, chat-like traffic (seeded pauses 5-60 s), "
+         "sustained ~50 % duty, idle, final burst. Phase boundaries: `phases-compare.csv` and the `phase` column of the samples.",
+         "", f"Room temperature: {args.room_c:g} C (entered with --room-c)." if args.room_c is not None else
+         "**Room temperature not recorded** (pass `--room-c`). Ambient is not controlled by this tool and shifts every temperature "
+         "by about +1 C per +1 C of room temperature, so compare only runs made in the same room conditions.", "",
+         f"Goals: chip <= {CHIP_LIMIT_C:g} C, battery <= {COMPARE_BATT_C:g} C, long life of chip, battery and fans (noise ignored). "
+         "Lower is better for temperature, time over limit, degree-seconds, fan seconds at high RPM, revolutions, starts/stops and "
+         "transitions; higher is better for tokens/min.", ""]
+    head = "| metric | " + " | ".join(c[0] for c in cols) + " |"
+    L += [head, "|" + "---|" * (len(cols) + 1)]
+    for label, key, nd in METRIC_ROWS:
+        if key is None:
+            for i in range(nf):
+                for fl, fk, fnd in FAN_ROWS:
+                    L.append(f"| fan {i}: {fl} | " + " | ".join(fmt(c[1]["metrics"].get(f"fan{i}_{fk}"), fnd) for c in cols) + " |")
+            continue
+        L.append(f"| {label} | " + " | ".join(fmt(c[1]["metrics"].get(key), nd) for c in cols) + " |")
+    L.append("| chip goal met (peak <= 80) | " + " | ".join(
+        "-" if c[1]["metrics"].get("chip_peak") is None else ("yes" if c[1]["metrics"]["chip_peak"] <= CHIP_LIMIT_C else "NO") for c in cols) + " |")
+    L.append("| battery goal met (peak <= 33) | " + " | ".join(
+        "-" if c[1]["metrics"].get("batt_peak") is None else ("yes" if c[1]["metrics"]["batt_peak"] <= COMPARE_BATT_C else "NO") for c in cols) + " |")
+    bad = [(r["label"], r["problem"]) for r in results if not r["valid"]]
+    L += ["", "## Validity", ""]
+    L += [f"- {a}: ABORTED/INVALID: {p}" for a, p in bad] or ["- all runs completed without abort."]
+    touts = [r["label"] for r in results if r.get("cooldown_timeout")]
+    if touts:
+        L.append(f"- cooldown timed out before the start conditions were met (chip < {args.compare_start_temp:g} C, "
+                 f"battery not above its reference + {args.compare_batt_tol:g} C): {', '.join(touts)}. Compare their start rows.")
+    L += ["", "Notes: chip = `highest` sensor aggregate (hot set = the helper failsafe's hot set). Degree-seconds are time-weighted "
+          "(sample gaps capped at 3 intervals). p95 is per sample. Fan starts/stops use <100 RPM = stopped, >=500 RPM = spinning. "
+          "Mode transitions count changes of the per-fan mode column (0 auto, 1 manual/held, 3 idle stop). "
+          "Throughput counts completed requests over the whole run including rests."]
+    for name, d in (arms_info or {}).items():
+        L.append(f"- arm `{name}`: {d}")
+    (outdir / "compare.md").write_text("\n".join(L) + "\n")
+
+
+def cool_match(ctl, args, batt_ref):
+    """Cool on macOS control until chip highest < --compare-start-temp and the battery is not above its
+    reference + --compare-batt-tol, or --compare-cooldown-max. Returns (chip, battery, waited_s, timed_out)."""
+    ctl.auto()
+    began = time.time()
+    while True:
+        try:
+            t = read_temps(ctl)
+        except Exception as e:
+            log(f"sensor read failed during cooldown: {e}")
+            t = {}
+        chip = t.get("highest") if t.get("highest") is not None else t.get("highestCPU")
+        batt = t.get("battery_max")
+        ok_chip = chip is not None and chip <= args.compare_start_temp
+        ok_batt = batt_ref is None or batt is None or batt <= batt_ref + args.compare_batt_tol
+        waited = time.time() - began
+        if ok_chip and ok_batt:
+            return chip, batt, waited, False
+        if waited >= args.compare_cooldown_max:
+            log(f"cooldown timeout after {waited:.0f}s (chip {fmt(chip)}, battery {fmt(batt)}, reference {fmt(batt_ref)}); continuing")
+            return chip, batt, waited, True
+        time.sleep(min(5, max(0.2, args.compare_cooldown_max - waited)))
+
+
+def wait_unheld(ctl, limit=60):
+    """Until `fanpilotctl status` shows no held fan (Held column 'yes'); re-issues auto all once at half time."""
+    end, retried = time.time() + limit, False
+    while True:
+        held = [ln for ln in ctl.run("status").stdout.splitlines() if re.match(r"^\s*\d+\s", ln) and re.search(r"\syes\b", ln)]
+        if not held:
+            return
+        if time.time() > end:
+            raise RuntimeError("fans still held after switching to System: " + held[0].strip())
+        if not retried and time.time() > end - limit / 2:
+            ctl.auto()
+            retried = True
+        time.sleep(2)
+
+
+def run_arm(ctl, app, arm, rep, label, variants, args, outdir, batt_ref, fan_max):
+    name, kind, _ = arm
+    res = {"arm": name, "rep": rep, "label": label, "valid": True, "problem": None, "metrics": {}}
+    power = sampler = None
+    rows, reqs, bounds, t0 = [], [], [], time.time()
+    try:
+        log(f"=== arm {label}: switching to System control and cooling down")
+        if app.state != "system":
+            app.apply(variants["system"], "system")
+        ctl.auto()
+        wait_unheld(ctl)
+        wait_failsafe_clear(ctl, 300)
+        chip, batt, waited, tout = cool_match(ctl, args, batt_ref)
+        res.update(start_chip_c=chip, start_batt_c=batt, cooldown_s=waited, cooldown_timeout=tout)
+        res["metrics"].update(start_chip_c=chip, start_batt_c=batt, cooldown_s=waited)
+        if kind != "system":
+            log(f"=== arm {label}: applying settings and relaunching the app")
+            app.apply(variants[name], name)
+        power = PowerReader(ctl, args.sample_interval)
+        power.start()
+        t0 = time.time()
+        sampler = Sampler(ctl, args.sample_interval, t0, power)
+        sampler.track_failsafe, sampler.forbid_manual = True, kind == "system"
+        sampler.tag = {"arm": name, "phase": ""}
+        sampler.start()
+        log(f"=== arm {label}: workload {args.compare_minutes:g} min (start chip {fmt(chip)} C, battery {fmt(batt)} C)")
+        run_schedule(args, sampler, name, t0, reqs, bounds)
+        if sampler.problem:
+            res["problem"] = sampler.problem
+    except KeyboardInterrupt:
+        res["problem"] = "interrupted"
+        raise
+    except Exception as e:
+        res["problem"] = f"{type(e).__name__}: {e}"
+        log(f"arm {label} aborted: {res['problem']}")
+    finally:
+        if sampler:
+            sampler.stop_ev.set()
+            sampler.join(10)
+            rows = sampler.rows
+        if power:
+            power.stop()
+        for q in reqs:
+            b = next((b for b in bounds if b["start_elapsed"] <= q["start_elapsed"] <= b["end_elapsed"] + 1), None)
+            q["arm"], q["phase"] = name, (b["phase"] if b else "")
+        tag = f"{name}-r{rep}"
+        write_csv(outdir / f"samples-compare-{tag}.csv", COMPARE_SAMPLE_FIELDS, rows)
+        write_csv(outdir / f"requests-compare-{tag}.csv", COMPARE_REQUEST_FIELDS, reqs)
+        with open(outdir / "phases-compare.csv", "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=["arm", "rep", "phase", "start_elapsed", "end_elapsed"])
+            if f.tell() == 0:
+                w.writeheader()
+            for b in bounds:
+                w.writerow({**b, "rep": rep})
+        res["metrics"].update(score_run(rows, reqs, fan_max, args.sample_interval))
+        res["valid"] = res["problem"] is None
+    return res
+
+
+def warm_up(args):
+    """One short and one prefill-sized request before any arm: loads the model and proves the long prompt fits."""
+    log("warm-up: loading the model and checking the long prompt fits")
+    post_completion(args.url, args.model, build_prompt(200), 8, args.seed, args.request_timeout)
+    post_completion(args.url, args.model, build_prompt(args.prefill_chars), 8, args.seed, args.request_timeout)
+
+
+def restore_app(app, ctl, backup, was_running):
+    """Always: quit the app, put back the original defaults, relaunch if it was running. Ignores Ctrl-C meanwhile."""
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        log("restoring the original FanPilot settings")
+        app.quit()
+        ctl.auto()
+        app.apply(backup, "original", relaunch=was_running)
+        log("original settings restored" + (" and the app relaunched" if was_running else " (the app was not running)"))
+    except Exception as e:
+        log(f"RESTORE FAILED: {e}. Restore by hand: quit FanPilot, then run: defaults import {APP_DOMAIN} <run folder>/app-settings-original.plist")
+        raise
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+def print_compare_plan(args, arms, orig=None, variants=None):
+    runs = len(arms)
+    per = args.compare_minutes * 60
+    lo = runs * (per + 60)
+    hi = runs * (per + args.compare_cooldown_max + 60)
+    print(f"Compare plan: model={args.model} url={args.url} ctl={args.ctl} app={args.app_path}")
+    print(f"  runs in order: {', '.join(f'{a[0]}' for a in arms)} ({runs} runs, repeat {args.repeat})")
+    for n, m, kind in phase_plan(args.compare_minutes):
+        print(f"  phase {n:<10} {kind:<8} {m:6.0f}s")
+    print(f"  each run: macOS control + cooldown (chip < {args.compare_start_temp:g} C, battery <= reference + "
+          f"{args.compare_batt_tol:g} C, max {args.compare_cooldown_max:.0f}s), then the arm's settings are applied "
+          f"(quit app, defaults import, relaunch), then {args.compare_minutes:g} min workload")
+    print(f"  the bench never holds or sets fans in any arm; app settings are restored at the end (backup in the run folder)")
+    print(f"Estimated wall time: {fmt_dur(lo)} (instant cooldowns) to {fmt_dur(hi)} (every cooldown times out)")
+    for k, s in (variants or {}).items():
+        print(f"  settings '{k}': {describe_settings(s)}")
+    print(f"Output: {args.out}")
+
+
+def run_compare(args, app=None):
+    arms = resolve_arms(args)
+    ctl = Ctl(args.ctl)
+    app = app or AppControl(args.app_path)
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+    r = ctl.run("status")
+    if r.returncode != 0:
+        raise SystemExit(f"'fanpilotctl status' failed ({r.stderr.strip() or r.stdout.strip()}); is the helper installed?")
+    backup_path = outdir / "app-settings-original.plist"
+    backup = app.export(backup_path)
+    if SETTINGS_KEY not in backup:
+        raise SystemExit(f"no {SETTINGS_KEY} in the app defaults; start FanPilot once first")
+    orig = settings_of(backup)
+    was_running = app.is_running()
+    variants = {"system": with_settings(backup, variant_settings(orig, "system"))}
+    for n, kind, pol in arms:
+        if kind == "app":
+            variants[n] = with_settings(backup, variant_settings(orig, "app", pol))
+    info = {k: describe_settings(settings_of(v)) for k, v in variants.items()}
+    log(f"original settings backed up to {backup_path}")
+
+    def on_signal(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+    for sg in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sg, on_signal)
+
+    fan_max = [f.get("maxRPM") for f in read_fans(ctl)]
+    results, counts = [], {}
+    try:
+        warm_up(args)
+        batt_ref = args.batt_ref
+        if batt_ref is None:
+            batt_ref = read_temps(ctl).get("battery_max")
+        log(f"battery reference {fmt(batt_ref)} C; fan max RPM {fan_max}")
+        for arm in arms:
+            counts[arm[0]] = counts.get(arm[0], 0) + 1
+            rep = counts[arm[0]]
+            label = arm[0] if args.repeat == 1 else f"{arm[0]}#{rep}"
+            results.append(run_arm(ctl, app, arm, rep, label, variants, args, outdir, batt_ref, fan_max))
+            write_compare(outdir, results, args, info)
+            log(f"arm {label} done: {'ok' if results[-1]['valid'] else 'INVALID: ' + str(results[-1]['problem'])}")
+    except KeyboardInterrupt:
+        log("interrupted")
+    finally:
+        try:
+            restore_app(app, ctl, backup, was_running)
+        finally:
+            if results:
+                write_compare(outdir, results, args, info)
+    log(f"results in {outdir}")
+    return results
+
+
 # ---------------------------------------------------------------- self-test
 
 FAKE_CTL = r'''#!{py}
@@ -1337,6 +1964,83 @@ def self_test():
         assert abs(fits[100]["R"] - 0.6) < 1e-9 and abs(fits[50]["a"] - 40) < 1e-9, fits
         cv = map_curve(syn, fits, 80, 5)
         assert cv == [(52.0, 50), (64.0, 50), (80.0, 100)], cv
+
+        # ---- compare mode: settings variants, scoring, schedule, and a full run with a fake app
+        orig_set = {"resumeOnLaunch": False, "lastMode": "curve", "policy": {"linkFans": True, "perFan": [
+            {"mode": "auto", "manualRPM": 0}, {"mode": "auto", "manualRPM": 0}], "curve": {"points": []}}}
+        v = variant_settings(orig_set, "app")
+        assert [f["mode"] for f in v["policy"]["perFan"]] == ["curve", "curve"] and v["resumeOnLaunch"] is True
+        assert orig_set["resumeOnLaunch"] is False and orig_set["policy"]["perFan"][0]["mode"] == "auto"  # copy only
+        v = variant_settings(dict(orig_set, lastMode="auto"), "app", {"perFan": [{"mode": "boost"}]})
+        assert v["policy"]["perFan"][0]["mode"] == "boost"
+        sysv = variant_settings(v, "system")
+        assert sysv["policy"]["perFan"][0]["mode"] == "auto"
+        plist = {SETTINGS_KEY: json.dumps(orig_set).encode(), "other": 1}
+        assert settings_of(with_settings(plist, v)) == v and with_settings(plist, v)["other"] == 1
+        # scoring on synthetic rows: 1 s apart, chip 78,82,84,70 (over 80: 2 s, 2+4=6 degree-s), fan0 0,3000,7000,7000
+        rws = [{"t": 100 + i, "highest": c, "hotset": c + 1, "battery_max": b, "fan_rpms": f"{r};{r}",
+                "fan_modes": m, "soc": 10.0 + i, "failsafe": fsv}
+               for i, (c, b, r, m, fsv) in enumerate([(78, 32, 0, "3;3", 0), (82, 33.5, 3000, "0;0", 0),
+                                                       (84, 34, 7000, "1;1", 1), (70, 30, 7000, "1;0", 0)])]
+        sc = score_run(rws, [{"ok": 1, "predicted_n": 100, "prompt_n": 50}, {"ok": 0}], [7000, 7000], 1.0)
+        assert sc["chip_peak"] == 84 and sc["chip_s_over"] == 2 and sc["chip_degs_over"] == 6, sc
+        assert sc["hot_s_over"] == 2 and sc["batt_s_over"] == 2 and abs(sc["batt_degs_over"] - 1.5) < 1e-9, sc
+        assert sc["fan0_s_ge90"] == 2 and sc["fan0_starts"] == 1 and sc["fan0_stops"] == 0, sc
+        assert sc["mode_transitions"] == 4 + 1 + 0 or sc["mode_transitions"] == 5, sc   # fan0: 3,0,1,1 ; fan1: 3,0,1,0
+        assert sc["manual_transitions"] == 3 and sc["failsafe_trips"] == 1 and sc["failsafe_s"] == 1, sc
+        assert sc["req_ok"] == 1 and sc["req_failed"] == 1 and sc["tokens"] == 100 and sc["duration_s"] == 4, sc
+        assert fan_starts_stops([0, 2000, 3000, 50, 0, 2300]) == (2, 1)
+        pl = phase_plan(10)
+        assert abs(sum(x[1] for x in pl) - 600) < 1e-6 and [x[0] for x in pl][:3] == ["cold", "prefill", "chat"]
+        assert chat_script(42, 180, 10) == chat_script(42, 180, 10) and chat_script(42, 180, 10) != chat_script(43, 180, 10)
+        assert all(1.5 <= p <= 60 for _, p in chat_script(1, 600, 32)) and all(5 <= p <= 60 for _, p in chat_script(1, 600, 32))
+        try:
+            resolve_arms(parse_args(["--arms", "smart,nope"]))
+            raise AssertionError("unknown arm accepted")
+        except SystemExit:
+            pass
+        pf = Path(td) / "prev.json"
+        pf.write_text(json.dumps({"perFan": [{"mode": "curve"}], "curve": {"points": []}}))
+        ar = resolve_arms(parse_args(["--arms", "smart,macos,prev", "--compare-settings", str(pf), "--repeat", "2"]))
+        assert [a[0] for a in ar] == ["smart", "macos", "prev"] * 2 and ar[2][2]["perFan"], ar
+
+        class FakeApp(AppControl):
+            def __init__(self, plist_):
+                super().__init__("/Applications/Fake.app", "Fake", wait=2)
+                self.domain, self.running, self.cmds = plist_, True, []
+            def sh(self, *cmd, timeout=30):
+                self.cmds.append(cmd[0])
+                ok = subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "pgrep":
+                    return subprocess.CompletedProcess(cmd, 0 if self.running else 1, "", "")
+                if cmd[0] == "osascript":
+                    self.running = False
+                elif cmd[0] == "open":
+                    self.running = True
+                elif cmd[:2] == ("defaults", "export"):
+                    Path(cmd[3]).write_bytes(plistlib.dumps(self.domain))
+                elif cmd[:2] == ("defaults", "import"):
+                    assert not self.running, "import while the app runs would be overwritten at its quit"
+                    self.domain = plistlib.loads(Path(cmd[3]).read_bytes())
+                return ok
+        fapp = FakeApp(plist)
+        o6 = Path(td) / "o6"
+        FAN_GRACE = 1.0
+        cres = run_compare(parse_args(base + ["--compare", "--arms", "smart,macos", "--compare-minutes", "0.4",
+                                              "--compare-cooldown-max", "2", "--compare-start-temp", "70",
+                                              "--room-c", "22", "--out", str(o6), "--prefill-chars", "3000"]), fapp)
+        assert [r["arm"] for r in cres] == ["smart", "macos"] and all(r["valid"] for r in cres), cres
+        assert fapp.domain == plist and fapp.running, "original settings must be restored and the app relaunched"
+        cmd_md = (o6 / "compare.md").read_text()
+        assert "| metric | smart | macos |" in cmd_md and "22 C" in cmd_md and "chip highest peak" in cmd_md, cmd_md
+        assert (o6 / "app-settings-original.plist").exists() and (o6 / "phases-compare.csv").exists()
+        with open(o6 / "compare.csv") as f:
+            crow = list(csv.DictReader(f))
+        assert len(crow) == 2 and float(crow[0]["tokens"]) > 0 and crow[0]["fan1_starts"] != "", crow[0]
+        with open(o6 / "samples-compare-macos-r1.csv") as f:
+            srow = list(csv.DictReader(f))
+        assert {r["phase"] for r in srow} >= {"cold", "chat"} and srow[0]["arm"] == "macos", srow[0]
+        assert (Path(td) / "mode").read_text() == "auto"
     srv.shutdown()
     print("SELF-TEST PASSED")
 
@@ -1378,6 +2082,24 @@ def parse_args(argv=None):
                    help="end a map cell and skip higher duties when the hot set (10 s mean) reaches this C")
     p.add_argument("--map-target", type=float, default=80, help="thermal target C for the fit and curve")
     p.add_argument("--map-margin", type=float, default=5, help="curve keeps predicted hot set <= target - margin")
+    p.add_argument("--compare", action="store_true",
+                   help="policy comparison: same scripted LLM workload under each --arms policy (the FanPilot app is "
+                        "switched by quit / defaults import / relaunch); writes compare.md and compare.csv")
+    p.add_argument("--arms", default="smart,macos",
+                   help="compare arms in order: smart (app, saved settings), macos (app on System), or --compare-settings file stems")
+    p.add_argument("--compare-settings", action="append", metavar="PATH",
+                   help="saved-policy JSON (settings, bare policy or plist export) as an extra app arm named after the file stem; repeatable")
+    p.add_argument("--repeat", type=int, default=1, help="compare: run the arm list this many times, interleaved (ABAB)")
+    p.add_argument("--compare-minutes", type=float, default=32, help="compare: workload minutes per run (phases scale)")
+    p.add_argument("--compare-start-temp", type=float, default=55, help="compare: cool to chip highest below this C")
+    p.add_argument("--compare-batt-tol", type=float, default=1.0, help="compare: battery must be <= its start reference + this C")
+    p.add_argument("--compare-cooldown-max", type=float, default=900, help="compare: max cooldown seconds before each run")
+    p.add_argument("--batt-ref", type=float, help="compare: battery reference C (default: read when the run starts)")
+    p.add_argument("--room-c", type=float, help="compare: room temperature in C, recorded in the report")
+    p.add_argument("--prefill-chars", type=int, default=24000, help="compare: long-prompt size in characters (~4 chars/token)")
+    p.add_argument("--app-path", default="/Applications/FanPilot.app")
+    p.add_argument("--score-csv", metavar="CSV", help="print the compare metrics of an existing samples CSV and exit")
+    p.add_argument("--fan-max", default="", help="with --score-csv: max RPM per fan, comma separated")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--yes", action="store_true", help="skip confirmation")
@@ -1401,8 +2123,28 @@ def main():
             for m in json.loads(r.read()).get("data", []):
                 print(m.get("id"))
         return
-    if not args.model:
+    if args.score_csv:
+        fm = [float(x) for x in args.fan_max.split(",") if x]
+        print(json.dumps(score_run(load_csv_rows(args.score_csv), [], fm or None), indent=1))
+        return
+    if not args.model and not (args.compare and args.dry_run):
         raise SystemExit("--model is required (use --list-models to see names)")
+    if args.compare:
+        args.model = args.model or "<MODEL>"
+        arms = resolve_arms(args)
+        variants = None
+        if args.dry_run:  # read-only: exports the app defaults to a temp file to show what each arm would apply
+            with tempfile.TemporaryDirectory() as td:
+                pl = AppControl(args.app_path).export(Path(td) / "e.plist")
+            orig = settings_of(pl)
+            variants = {"system": variant_settings(orig, "system")}
+            variants.update({n: variant_settings(orig, "app", pol) for n, k, pol in arms if k == "app"})
+        print_compare_plan(args, arms, variants=variants)
+        if args.dry_run:
+            return
+        confirm(args)
+        run_compare(args)
+        return
     if args.map:
         fans = parse_pcts(args.map_fans, "map fan level", MIN_FIXED_PCT, True)
         duties = parse_pcts(args.map_duties, "map duty", 1, False)

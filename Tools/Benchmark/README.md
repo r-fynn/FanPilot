@@ -70,3 +70,20 @@ The main goal is keeping the laptop cool under sustained LLM work, not speed. Bo
 alone cannot hold the load and the jobs' back-off (thermal.json) has to. Tokens/s is secondary
 information. For building the fan curve, `--calibrate` is the primary run (steady temperatures per fan
 level); the throughput run is optional.
+
+## Policy comparison (`--compare`)
+Compares fan-control policies (arms) on the same scripted local-LLM workload and scores them against the goals chip <= 80 C, battery <= 33 C and component longevity (noise is ignored).
+Arms: `smart` (the FanPilot app in control with its saved Smart/curve settings), `macos` (the app on System, so macOS controls the fans), and any `--compare-settings PATH` (a saved-policy JSON, a settings JSON or a plist export; arm name = file stem). The bench never holds or sets fans in any arm.
+The app is switched by quitting it (`osascript`), `defaults import com.fanpilot.app` of a modified copy of the exported settings (`fanpilot.settings.v1`: `policy.perFan[].mode` = `auto` for System, the saved temperature mode otherwise, with `resumeOnLaunch` on), and relaunching it. The original export is saved as `app-settings-original.plist` in the run folder and restored at the end, also on Ctrl-C, SIGTERM or an error.
+Before every run the app is put on System, the fans are released and the Mac cools until chip highest < `--compare-start-temp` (55 C) and the battery is not above its starting reference + `--compare-batt-tol` (1 C), or `--compare-cooldown-max` (900 s) passes (the start values are reported). Workload (scaled by `--compare-minutes`, default 32): cold start 2, long-prompt prefill 2, chat-like requests with seeded 5-60 s pauses 10, sustained ~50 % duty 10, idle 5, final burst 3 minutes. A warm-up pair of requests before the first arm loads the model and checks that the long prompt (`--prefill-chars`, default 24000, about 6k tokens) fits the server context.
+```
+# plan only (reads the app defaults, changes nothing)
+uv run Tools/Benchmark/bench.py --compare --dry-run --model <MODEL> --compare-minutes 10
+# 10-minute smoke run
+uv run Tools/Benchmark/bench.py --compare --model <MODEL> --arms smart,macos --compare-minutes 10 --room-c 22
+# full run, ABAB twice, plus the previous policy
+uv run Tools/Benchmark/bench.py --compare --model <MODEL> --arms smart,macos,previous --compare-settings prev.json --repeat 2 --room-c 22
+# score an existing samples CSV
+uv run Tools/Benchmark/bench.py --score-csv bench-results/<run>/samples-map.csv --fan-max 7826,7826
+```
+Output: `compare.md` (side-by-side table), `compare.csv` (one row per run), `samples-compare-<arm>-r<N>.csv` (with `arm`, `phase`, `failsafe` columns), `requests-compare-*.csv`, `phases-compare.csv`, `app-settings-original.plist`. A run is aborted (not the whole comparison) when the failsafe stays active over 120 s, the thermal.json ceiling clock trips, the load fails five times in a row, or (macOS arm) a fan is held in manual mode. Ambient room temperature is not controlled: enter it with `--room-c` and compare only runs made under the same room conditions.
