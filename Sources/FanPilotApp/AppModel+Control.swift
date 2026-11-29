@@ -361,7 +361,7 @@ extension AppModel {
         if let status = helper.status, !status.fans.isEmpty {
             fans = status.fans.map {
                 .init(index: $0.index, rpm: $0.actualRPM, mode: ThermalSnapshot.Fan.modeName($0.mode),
-                      held: $0.guardHold == true)
+                      held: $0.owned)
             }
         } else {
             fans = infos.compactMap { info in
