@@ -186,9 +186,10 @@ final class SensorEngineTests: XCTestCase {
         let smc = CountingSMC(backing)
         let engine = Fixtures.engine(smc: smc, policy: PollingPolicy(otherInterval: 60, hidInterval: 60, watchedOtherCount: 3))
         let t0 = Date(timeIntervalSince1970: 2_000_000)
-        Fixtures.setTemp(backing, "TVD0", 69)
-        Fixtures.setTemp(backing, "TCMb", 64)
-        Fixtures.setTemp(backing, "TPD0", 63)
+        // Off the raw 1/64 C grid (filtered rails): whole numbers would count 20 C lower.
+        Fixtures.setTemp(backing, "TVD0", 69.3)
+        Fixtures.setTemp(backing, "TCMb", 64.2)
+        Fixtures.setTemp(backing, "TPD0", 63.1)
         _ = engine.refresh(now: t0)
 
         smc.resetCounts()

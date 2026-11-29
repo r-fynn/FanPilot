@@ -275,8 +275,14 @@ public final class SensorEngine: @unchecked Sendable {
         let candidates = readings.filter {
             $0.sensor.area == .other && $0.sensor.source == .smc && HotSet.contains($0.sensor) && $0.value.isFinite
         }
-        let hottest = candidates.sorted { $0.value > $1.value }.prefix(policy.watchedOtherCount)
-        return Set(hottest.map(\.sensor.id))
+        // Ranked by what each reading counts as in the hot set, not by its raw number: on the M4 Pro
+        // dozens of raw hotspots (`Tp??`, `TCMz`) read 10-20 C above the filtered rails (`TVD0`,
+        // `TCMb`) that actually lead the hot set, and ranking raw numbers left those rails carried
+        // over for the whole `otherInterval`.
+        let effective = SensorAggregates.hotSetValues(candidates, shiftRawHotspots: hardware.isAppleSilicon,
+                                                      reference: readings)
+        let hottest = zip(candidates, effective).sorted { $0.1 > $1.1 }.prefix(policy.watchedOtherCount)
+        return Set(hottest.map(\.0.sensor.id))
     }
 
     /// Forgets the per-sensor session maxima ("Reset Max Temperatures").

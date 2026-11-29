@@ -32,16 +32,19 @@ public struct ThermalSnapshot: Equatable, Sendable {
     public var t: Double
     public var highest: Double?
     public var hotset: Double?
+    /// Id of the sensor behind `hotset` (`smc:TVD0`), nil if unknown.
+    public var hotsetSensor: String?
     public var battery: Double?
     public var socW: Double?
     public var failsafe: Bool
     public var fans: [Fan]
 
     public init(t: Double, highest: Double?, hotset: Double?, battery: Double?, socW: Double?,
-                failsafe: Bool, fans: [Fan]) {
+                failsafe: Bool, fans: [Fan], hotsetSensor: String? = nil) {
         self.t = t
         self.highest = highest
         self.hotset = hotset
+        self.hotsetSensor = hotsetSensor
         self.battery = battery
         self.socW = socW
         self.failsafe = failsafe
@@ -53,7 +56,7 @@ public struct ThermalSnapshot: Equatable, Sendable {
             .appendingPathComponent("Library/Application Support/FanPilot/thermal-snapshot.json")
     }
 
-    /// `{"version":1,"t":...,"highest":...,"hotset":...,"battery":...,"socW":...,"failsafe":...,"fans":[...]}`
+    /// `{"version":1,"t":...,"highest":...,"hotset":...,"hotsetSensor":...,"battery":...,"socW":...,"failsafe":...,"fans":[...]}`
     /// with nulls for unknown values (non-finite numbers count as unknown).
     public func jsonData() -> Data {
         func num(_ v: Double?) -> Any {
@@ -65,6 +68,7 @@ public struct ThermalSnapshot: Equatable, Sendable {
             "t": num(t),
             "highest": num(highest),
             "hotset": num(hotset),
+            "hotsetSensor": hotsetSensor ?? NSNull(),
             "battery": num(battery),
             "socW": num(socW),
             "failsafe": failsafe,

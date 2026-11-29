@@ -116,18 +116,18 @@ public enum SensorPlanner {
 /// the SoC rails that land in "Other". Battery, airflow, palm rest, wireless and storage are
 /// excluded: they are slow, cool, or both, and a hot battery cannot be fixed by spinning the fans
 /// faster.
+///
+/// The "Other" keys are exactly the helper's (`HotSetRules.isHotSMCKey`), so the app's emergency and
+/// Target logic never see a sensor the failsafe ignores. A wider prefix list (`TV*`, `Ts*`, `ftP*`)
+/// once let `TVMR`, a slow peak-hold rail on the M4 Pro that reads 20-30 C above every die sensor
+/// under load (101.4 C while the die was at 81 C), become the app's hot set.
 public enum HotSet {
-    /// Key prefixes in the "Other" group that are die- or rail-level silicon sensors on Apple
-    /// Silicon: leftover core and cluster keys, plus `TV*` `TCM*` `TPD*` `TRD*` `TUD*` (the sensors
-    /// that were hottest under an all-core load, measured on an M5 Pro MacBook Pro).
-    static let otherSoCPrefixes = ["Tp", "Tm", "Tg", "Te", "Ts", "ftE", "ftP", "ftG", "TV", "TCM", "TPD", "TRD", "TUD"]
-
     public static func contains(_ sensor: Sensor) -> Bool {
         switch sensor.area {
         case .cpu, .gpu, .soc:
             return true
         case .other:
-            return sensor.source == .smc && otherSoCPrefixes.contains { sensor.key.hasPrefix($0) }
+            return sensor.source == .smc && HotSetRules.isHotSMCKey(sensor.key)
         default:
             return false
         }

@@ -114,7 +114,8 @@ enum ReadCommands {
     private static func aggregatesJSON(_ a: SensorAggregates, failsafe: HotSetReading) -> [String: Any] {
         func v(_ x: Double?) -> Any { x ?? NSNull() }
         return ["computerAverage": v(a.computerAverage), "highest": v(a.highest), "averageCPU": v(a.averageCPU),
-                "highestCPU": v(a.highestCPU), "failsafeHotSet": v(failsafe.maxTempC)]
+                "highestCPU": v(a.highestCPU), "failsafeHotSet": v(failsafe.maxTempC),
+                "failsafeHotSetSensor": failsafe.hottest ?? NSNull()]
     }
 
     /// The temperature the helper's failsafe would see right now: the same two providers it uses.

@@ -77,20 +77,26 @@ public struct SensorAggregates: Equatable, Sendable {
         }
 
         let hot = readings.filter { HotSet.contains($0.sensor) && !$0.held }
-        let shift = shiftRawHotspots
-            && HotSetRules.hasFilteredReading(hot.filter { $0.valid && followsRawRule($0) }.map { $0.value })
-        for reading in hot {
+        for (reading, value) in zip(hot, hotSetValues(hot, shiftRawHotspots: shiftRawHotspots, reference: readings)) {
             let usable = reading.valid || (reading.value.isFinite && reading.value >= Constants.maxValidTempC)
             guard usable else { continue }
             if reading.valid { result.hotSetValidCount += 1 }
-            let value = followsRawRule(reading)
-                ? HotSetRules.effectiveTemperature(reading.value, shiftRaw: shift) : reading.value
             if result.hotSetMax == nil || value > result.hotSetMax! {
                 result.hotSetMax = value
                 result.hotSetMaxSensorID = reading.sensor.id
             }
         }
         return result
+    }
+
+    /// What each of `readings` counts as in the hot set: raw hotspots `HotSetRules.rawHotspotOffsetC`
+    /// lower when `reference` (the whole sample) holds a live filtered hot-set reading.
+    static func hotSetValues(_ readings: [SensorReading], shiftRawHotspots: Bool, reference: [SensorReading]) -> [Double] {
+        let shift = shiftRawHotspots && HotSetRules.hasFilteredReading(
+            reference.filter { HotSet.contains($0.sensor) && !$0.held && $0.valid && followsRawRule($0) }.map { $0.value })
+        return readings.map {
+            followsRawRule($0) ? HotSetRules.effectiveTemperature($0.value, shiftRaw: shift) : $0.value
+        }
     }
 
     /// The readings the helper's prefix scan judges by the raw-hotspot rule: SMC keys of its hot

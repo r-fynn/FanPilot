@@ -55,6 +55,51 @@ final class HotSetSemanticsTests: XCTestCase {
                        "decided per refresh, not once at discovery")
     }
 
+    // MARK: Regression: app hot set ~20 C above the helper's (M4 Pro, 2026-11-30)
+
+    /// Recorded under a fine-tune on a `Mac16,8`: the helper's failsafe saw 81.8 C while the app's
+    /// hot set (and `thermal-snapshot.json`) said 101.4 C. The app took `TVMR`, a filtered peak-hold
+    /// rail outside the helper's key families, at face value.
+    func testKeysOutsideTheHelpersFamiliesDoNotSpikeTheHotSet() {
+        let a = SensorAggregates.compute(from: [
+            reading("Tp0D", .cpu, 80.62045),          // filtered core (the "highest" sensor)
+            reading("TVD0", .other, 79.92411),        // filtered rail
+            reading("TVMR", .other, 101.40625),       // peak-hold rail: not in the helper's hot set
+            reading("ftP7", .other, 79.92411),        // duplicate of TVD0, not a helper key
+            reading("Ts0I", .other, 103.59375),       // raw skin key on the grid, not a helper key
+            reading("TCMz", .other, 101.765625),      // raw hotspot: counts 81.77
+            reading("Tp29", .other, 101.765625),      // raw hotspot
+        ])
+        XCTAssertEqual(a.hotSetMax ?? 0, 81.765625, accuracy: 1e-9, "what the helper's failsafe reports")
+        XCTAssertEqual(a.hotSetMaxSensorID, "smc:TCMz")
+    }
+
+    /// The watch list that keeps hot "Other" sensors fresh between full passes ranks by the value
+    /// that counts, so filtered rails are not crowded out by raw hotspots and carried over stale.
+    func testWatchedOtherSensorsAreRankedByTheirHotSetValue() {
+        let backing = Fixtures.m5ProSMC()
+        Fixtures.setTemp(backing, "TCMz", 101.765625)  // raw: counts 81.77
+        Fixtures.setTemp(backing, "Tp00", 100.5)       // raw: counts 80.5
+        Fixtures.setTemp(backing, "Tp08", 99.25)       // raw: counts 79.25
+        Fixtures.setTemp(backing, "TVD0", 85.3)        // filtered: leads the hot set
+        Fixtures.setTemp(backing, "TVMR", 101.4)       // not a hot-set key at all
+        let smc = CountingSMC(backing)
+        let engine = Fixtures.engine(smc: smc, policy: PollingPolicy(otherInterval: 60, hidInterval: 60, watchedOtherCount: 3))
+        let t0 = Date(timeIntervalSince1970: 4_000_000)
+        let first = engine.refresh(now: t0)
+        XCTAssertEqual(first.aggregates.hotSetMax ?? 0, 85.3, accuracy: 0.001)
+        XCTAssertEqual(first.aggregates.hotSetMaxSensorID, "smc:TVD0")
+
+        smc.resetCounts()
+        Fixtures.setTemp(backing, "TVD0", 70.1)        // load drops
+        let next = engine.refresh(now: t0.addingTimeInterval(2))
+        XCTAssertEqual(smc.reads(of: "TVD0"), 1, "the leading filtered rail is watched")
+        XCTAssertEqual(smc.reads(of: "TVMR"), 0, "a non-hot-set key is not watched")
+        XCTAssertEqual(smc.reads(of: "Tp08"), 0)
+        XCTAssertEqual(next.aggregates.hotSetMax ?? 0, 81.765625, accuracy: 0.001, "no stale 85.3 carried over")
+        XCTAssertEqual(next.aggregates.hotSetMaxSensorID, "smc:TCMz")
+    }
+
     // MARK: Held readings
 
     func testHeldReadingsAreMarkedAndLeftOutOfTheHotSet() {

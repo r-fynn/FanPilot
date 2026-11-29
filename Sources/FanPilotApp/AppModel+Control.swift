@@ -370,9 +370,14 @@ extension AppModel {
                 }
             }
         }
+        // `emergencyTemperature` is the hot set, else `highest`: name whichever sensor that is.
+        let aggregates = snapshot.aggregates
+        let hotsetSensor = temps.hotSetMax != nil ? aggregates.hotSetMaxSensorID
+            : (temps.highest != nil ? aggregates.highestSensorID : nil)
         thermalSnapshotWriter.write(ThermalSnapshot(
             t: Date().timeIntervalSince1970, highest: temps.highest, hotset: temps.emergencyTemperature,
-            battery: temps.battery, socW: freshPower(now: now)?.socW, failsafe: helper.failsafe.active, fans: fans))
+            battery: temps.battery, socW: freshPower(now: now)?.socW, failsafe: helper.failsafe.active, fans: fans,
+            hotsetSensor: hotsetSensor))
     }
 
     /// True once a Target fan has asked for the ceiling (`maxAutoPercent`, or 100 %) continuously for
