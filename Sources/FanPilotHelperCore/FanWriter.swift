@@ -46,6 +46,12 @@ public enum FanWriterError: Error, Equatable, Sendable, CustomStringConvertible 
         }
     }
 
+    /// True for a refusal because macOS has the fan stopped at idle (mode 3).
+    public var isIdleStop: Bool {
+        if case .modeRejected(_, let detail) = self { return detail == FanWriter.idleStopDetail }
+        return false
+    }
+
     /// The protocol error code a client sees for this failure.
     public var wireCode: WireErrorCode {
         switch self {
@@ -809,11 +815,12 @@ public final class FanWriter {
         }
 
         // macOS stopped the fan at idle (mode 3). Forcing manual over it is the race behind the
-        // 2026-11-27 incident (fan left manual at target 0), so hand the fan back instead. In
-        // failsafe we keep fighting: holding maximum matters more there.
-        if mode == FanKeyReader.idleStopMode, allowOverrideRelease {
-            HelperLog.warning("fan \(index): macOS stopped it at idle (mode 3); handing it back")
-            _ = release(fan: index, reason: "os_idle_stop")
+        // 2026-11-27 incident (fan left manual at target 0, mode writes refused, FBAD latched), so
+        // hand the fan back instead. This holds in failsafe too: a fan stuck in manual at 0 is worse
+        // than one under macOS's own controller, which spins it as the machine heats. The failsafe
+        // tries a fresh takeover every tick, which goes ahead once the fan has left mode 3.
+        if mode == FanKeyReader.idleStopMode {
+            yieldToIdleStop(info, why: allowOverrideRelease ? "reassertion" : "failsafe reassertion")
             return .yieldedToIdleStop
         }
 
@@ -883,28 +890,59 @@ public final class FanWriter {
             if let tg = SMCKeys.fan(index, .target) {
                 record.originalTarget = try? smc.read(tg).bytes
             }
-            if record.originalMode == FanKeyReader.idleStopMode {
+            switch record.originalMode {
+            case FanKeyReader.idleStopMode?:
                 // macOS has stopped this fan at idle. Measured on an M4 Pro: writing manual mode in
                 // this state races the firmware (0x82 refusals), and once it left fan 1 in manual at
                 // target 0 with FBAD latched. Leave it to macOS; it spins the fan up (mode 0) as the
                 // machine warms, and the next attempt then succeeds.
-                throw FanWriterError.modeRejected(fan: index, detail: "macOS has stopped this fan at idle (mode 3); retry once it spins")
-            }
-            if let mode = record.originalMode, mode == 1 {
+                throw FanWriterError.modeRejected(fan: index, detail: Self.idleStopDetail)
+            case nil:
+                // Unknown is not auto: it may be the idle stop we cannot see.
+                throw FanWriterError.modeRejected(fan: index, detail: Self.modeUnreadableDetail)
+            case 1?:
                 HelperLog.warning("fan \(index) was already in manual mode before takeover (another tool?)")
+            default:
+                break
             }
             owned[index] = record
-        } else if FanKeyReader.mode(smc: smc, fan: info) == 1 {
-            return false   // already ours and still manual: skip the mode write
+        } else {
+            switch FanKeyReader.mode(smc: smc, fan: info) {
+            case 1?:
+                return false   // already ours and still manual: skip the mode write
+            case FanKeyReader.idleStopMode?:
+                // Ours, but macOS has since stopped it at idle: the same race as above. Hand it back.
+                yieldToIdleStop(info, why: "takeover of an owned fan")
+                throw FanWriterError.modeRejected(fan: index, detail: Self.idleStopDetail)
+            case nil:
+                throw FanWriterError.modeRejected(fan: index, detail: Self.modeUnreadableDetail)
+            default:
+                break
+            }
         }
 
-        // 2. Older M-series: unlock test mode first (best effort; the mode write is what decides).
-        if info.hasFtst { setFtst(info) }
-
-        // 3. Manual mode, verified, with retries (thermalmonitord may reclaim it).
+        // 2 and 3. Manual mode, verified, with retries (thermalmonitord may reclaim it). Every attempt
+        // reads the mode right before it writes: macOS can idle-stop the fan between two attempts,
+        // and a write that "failed" may have landed after all.
         var smcErrors = 0
+        var wroteMode = false
+        var gate: ModeGate?
         let failure = retrying(attempts, backoff: backoff) { attempt in
-            if attempt > 0, info.hasFtst { self.setFtst(info) }
+            switch FanKeyReader.mode(smc: self.smc, fan: info) {
+            case 1? where attempt > 0:
+                return nil   // the previous attempt's write landed late; nothing more to write
+            case FanKeyReader.idleStopMode?:
+                gate = .idleStop
+                throw ModeGate.idleStop
+            case nil:
+                gate = .unreadable
+                throw ModeGate.unreadable
+            default:
+                break
+            }
+            // Older M-series: unlock test mode first (best effort; the mode write is what decides).
+            if info.hasFtst { self.setFtst(info) }
+            wroteMode = true
             do { try self.writeMode(info, manual: true) } catch {
                 smcErrors += 1
                 throw error
@@ -913,14 +951,50 @@ public final class FanWriter {
             return mode == 1 ? nil : "mode reads \(mode.map(String.init) ?? "unreadable") after writing manual"
         }
         if let failure {
-            HelperLog.warning("fan \(index): manual mode not accepted after \(max(attempts, 1)) attempts (\(smcErrors) SMC errors; last: \(failure)) [\(snapshotText(info))]")
-            if isNew {
-                _ = release(fan: index, reason: "mode_rejected")
-                secureLateManualMode(info)
+            let detail: String
+            switch gate {
+            case .idleStop?:
+                detail = Self.idleStopDetail   // logged by `yieldToIdleStop` below
+            case .unreadable?:
+                detail = Self.modeUnreadableDetail
+                HelperLog.warning("fan \(index): mode became unreadable during the takeover; no further manual-mode write [\(snapshotText(info))]")
+            case nil:
+                detail = failure
+                HelperLog.warning("fan \(index): manual mode not accepted after \(max(attempts, 1)) attempts (\(smcErrors) SMC errors; last: \(failure)) [\(snapshotText(info))]")
             }
-            throw FanWriterError.modeRejected(fan: index, detail: failure)
+            if gate == .idleStop {
+                // Owned or new, a fan macOS idle-stopped is the system's again.
+                yieldToIdleStop(info, why: "during a takeover")
+            } else if isNew {
+                _ = release(fan: index, reason: "mode_rejected")
+            }
+            if wroteMode, isNew || gate == .idleStop { secureLateManualMode(info) }
+            throw FanWriterError.modeRejected(fan: index, detail: detail)
         }
         return true
+    }
+
+    /// Why `engage` stopped before writing manual mode. Thrown inside `retrying` as a permanent error.
+    private enum ModeGate: Error {
+        case idleStop
+        case unreadable
+    }
+
+    /// Text of a refusal because macOS has the fan stopped at idle. The app matches on part of it
+    /// ("stopped this fan at idle") to treat the refusal as a wait, not a fault.
+    public static let idleStopDetail = "macOS has stopped this fan at idle (mode 3); retry once it spins"
+    public static let modeUnreadableDetail = "the fan's mode cannot be read; not switching it to manual blind"
+
+    /// Hands an owned fan that macOS has idle-stopped (mode 3) back to the system: the ownership
+    /// record goes, nothing is written over mode 3 (`release` sees it as system controlled). The fan
+    /// is macOS's responsibility until it leaves mode 3; a later takeover then starts afresh.
+    private func yieldToIdleStop(_ info: FanInfo, why: String) {
+        if emergency {
+            HelperLog.critical("fan \(info.index): FAILSAFE is hot but macOS has this fan stopped at idle (mode 3); not forcing manual mode over it (\(why)). macOS's own controller is responsible for it until it spins [\(snapshotText(info))]")
+        } else {
+            HelperLog.warning("fan \(info.index): macOS stopped it at idle (mode 3); handing it back (\(why))")
+        }
+        _ = release(fan: info.index, reason: "os_idle_stop")
     }
 
     /// After a failed takeover: looks once more, `engageSettle` later. A mode write the SMC reported
@@ -1034,6 +1108,7 @@ public final class FanWriter {
     }
 
     private static func isPermanent(_ error: Error) -> Bool {
+        if error is ModeGate { return true }
         switch error as? SMCError {
         case .sizeMismatch, .notWritable, .writeNotPermitted, .keyNotFound, .payloadTooLarge, .closed: return true
         default: return false

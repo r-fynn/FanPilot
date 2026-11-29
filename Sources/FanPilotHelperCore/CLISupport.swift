@@ -1,4 +1,5 @@
 import FanPilotKit
+import FanPilotSensors
 import Foundation
 
 /// Parsing and formatting helpers for `fanpilotctl`, kept here so they are unit-tested.
@@ -138,6 +139,7 @@ public enum CLISupport {
         case 0: return "auto"
         case 1: return "manual"
         case Int(FanKeyReader.idleStopMode): return "idle stop"
+        case FanReading.unknownMode: return "mode unreadable"
         default: return "mode \(mode)"
         }
     }

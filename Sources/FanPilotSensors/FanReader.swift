@@ -49,6 +49,14 @@ public enum FanNaming {
     }
 }
 
+extension FanReading {
+    /// `mode` when the mode key (or the `FS! ` bit) could not be read. Not auto, not manual, not
+    /// idle stop: a controller must not start a takeover on it.
+    public static let unknownMode = -1
+
+    public var isModeKnown: Bool { mode != Self.unknownMode }
+}
+
 /// Fan discovery and live fan readings (docs/SPEC.md 2.3, 2.6).
 ///
 /// Everything here is a read; this type cannot change a fan. Thread-safe.
@@ -153,11 +161,14 @@ public final class FanReader: @unchecked Sendable {
             let lowRPM = readRPM(fan.index, .minimum) ?? fan.minRPM
             let highRPM = readRPM(fan.index, .maximum) ?? fan.maxRPM
 
+            // An unreadable mode is unknown, never "auto": auto would invite a takeover of a fan whose
+            // state (manual, or macOS's idle stop) nobody can see. A fan without a mode key and
+            // without `FS! ` has no mode to speak of and keeps reading as system controlled.
             var mode = 0
-            if let modeKey = fan.modeKey.flatMap({ FourCC($0) }), let value = try? smc.readUInt8(modeKey) {
-                mode = Int(value)
-            } else if fan.backend == .intelForced, let forceBits {
-                mode = (forceBits >> UInt16(fan.index)) & 1 == 1 ? 1 : 0
+            if let modeKey = fan.modeKey.flatMap({ FourCC($0) }) {
+                mode = (try? smc.readUInt8(modeKey)).map(Int.init) ?? FanReading.unknownMode
+            } else if fan.backend == .intelForced {
+                mode = forceBits.map { ($0 >> UInt16(fan.index)) & 1 == 1 ? 1 : 0 } ?? FanReading.unknownMode
             }
             return FanReading(index: fan.index, actualRPM: actual, targetRPM: target, mode: mode,
                               minRPM: lowRPM, maxRPM: highRPM)

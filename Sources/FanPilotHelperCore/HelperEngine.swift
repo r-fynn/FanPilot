@@ -104,6 +104,8 @@ public final class HelperEngine {
     private var lastHoldSummaryAt: TimeInterval?
     /// When the hot set first dropped below `guardReleaseBelowC` (nil: warm, or no guard hold).
     private var guardCoolSince: TimeInterval?
+    /// Fans the hot failsafe left to macOS because they read mode 3 (logged once per episode).
+    private var failsafeIdleStopped: Set<Int> = []
 
     /// - Parameters:
     ///   - failsafeTestC: lowers the failsafe trigger below the usual 85 C floor (never above the
@@ -419,7 +421,15 @@ public final class HelperEngine {
         let info = try requireControllable(fan)
         if !gated { try gateControl(for: info, now: now) }
 
-        let write = try writer.takeover(fan: fan, rpm: rpm)
+        let write: FanWrite
+        do {
+            write = try writer.takeover(fan: fan, rpm: rpm)
+        } catch {
+            // The writer may have handed the fan back (macOS idle-stopped it): a hold without
+            // ownership would make the next heartbeat claim a fan nobody holds.
+            if !writer.isOwned(fan) { holds[fan] = nil }
+            throw error
+        }
         let previous = holds[fan]
         if let previous, let oldOwner = previous.owner, oldOwner != connection {
             HelperLog.info("fan \(fan): control moves from connection \(oldOwner) to \(connection)")
@@ -585,8 +595,11 @@ public final class HelperEngine {
                 cooldownUntil[fan] = now + Self.overrideCooldownSeconds
                 recordError("os_override: the system reverted fan \(fan) \(corrections) times in \(Int(FanWriter.fightWindow)) s; released to auto")
             case .yieldedToIdleStop:
+                // Also in failsafe (the writer logged it loudly then); `forceMissingFansToMaximum`
+                // takes the fan over again once it has left mode 3.
                 holds[fan] = nil
                 cooldownUntil[fan] = now + Self.overrideCooldownSeconds
+                if failsafe.isHot { failsafeIdleStopped.insert(fan) }
             case .correctionFailed(let detail), .readFailed(let detail):
                 recordError("fan \(fan): \(detail)")
             case .ok, .notOwned, .skippedDICT, .corrected:
@@ -658,6 +671,7 @@ public final class HelperEngine {
         let transition = failsafe.update(now: now, hotMax: reading.maxTempC,
                                          controlling: !holds.isEmpty || !writer.pendingReleases.isEmpty)
         writer.emergency = failsafe.isHot
+        if !failsafe.isHot { failsafeIdleStopped.removeAll() }
         guard let transition else { return }
 
         switch transition {
@@ -693,8 +707,18 @@ public final class HelperEngine {
             if isHeldAtMaximum(info) { continue }
             do {
                 try writer.takeover(fan: info.index, rpm: info.maxRPM)
+                failsafeIdleStopped.remove(info.index)
                 if holds[info.index] == nil {
                     holds[info.index] = Hold(owner: nil, clientRPM: nil, leaseExpiry: nil, since: now)
+                }
+            } catch let error as FanWriterError where error.isIdleStop {
+                // macOS has this fan stopped at idle: never forced to manual, not even now. The writer
+                // wrote nothing (and released it if it was ours); every tick tries again, and the
+                // takeover goes ahead once macOS spins the fan. Said loudly once per episode.
+                holds[info.index] = nil
+                if failsafeIdleStopped.insert(info.index).inserted {
+                    HelperLog.critical("FAILSAFE: fan \(info.index) is stopped at idle by macOS (mode 3); not forcing manual mode over it. macOS's controller is responsible for it; retrying once it leaves mode 3")
+                    recordError("failsafe: fan \(info.index) idle-stopped by macOS (mode 3), left to macOS")
                 }
             } catch {
                 recordError("failsafe could not force fan \(info.index) to maximum: \(error)")

@@ -507,7 +507,9 @@ final class FanWriterTests: XCTestCase {
             guard case FanWriterError.modeRejected(_, let detail)? = error as? FanWriterError else {
                 return XCTFail("\(error)")
             }
-            XCTAssertTrue(detail.contains("refusing write"), detail)
+            // A two-byte "mode" does not read as a mode at all, so the pre-write mode check refuses
+            // before the write guard would have to.
+            XCTAssertEqual(detail, FanWriter.modeUnreadableDetail)
         }
         XCTAssertTrue(smc.writes.isEmpty, "a size mismatch must never reach the hardware")
     }
@@ -665,11 +667,89 @@ final class FanWriterTests: XCTestCase {
         XCTAssertFalse(writer.isOwned(0))
         XCTAssertFalse(smc.writes(to: "F0md").contains([1]), "never forced back to manual")
 
-        // In failsafe we keep holding the fan.
+        // In failsafe too: never manual over mode 3, and said loudly.
+        let logs = LogCapture()
         smc.setUInt8("F0md", 0, attributes: 0xd0)
         try writer.takeover(fan: 0, rpm: 3000)
+        smc.clearWrites()
+        writer.emergency = true
         smc.setUInt8("F0md", 3, attributes: 0xd0)
-        guard case .corrected = writer.reassert(fan: 0, now: 1, allowOverrideRelease: false) else { return XCTFail() }
+        XCTAssertEqual(writer.reassert(fan: 0, now: 1, allowOverrideRelease: false), .yieldedToIdleStop)
+        XCTAssertFalse(writer.isOwned(0))
+        XCTAssertFalse(smc.writes(to: "F0md").contains([1]), "not even the failsafe forces manual over mode 3")
+        XCTAssertTrue(logs.contains(.critical, "stopped at idle (mode 3)"))
+    }
+
+    // MARK: Mode read before every manual-mode write
+
+    /// An owned fan that macOS idle-stops between two takeover attempts must not get a manual write.
+    func testOwnedFanThatFlipsToIdleStopIsNeverWrittenManualOnRetarget() throws {
+        let smc = MockSMC.appleSilicon()
+        let (writer, _) = makeWriter(smc)
+        try writer.takeover(fan: 0, rpm: 3000)
+        smc.clearWrites()
+        smc.setUInt8("F0md", 3, attributes: 0xd0)
+
+        XCTAssertThrowsError(try writer.takeover(fan: 0, rpm: 3200)) { error in
+            XCTAssertTrue((error as? FanWriterError)?.isIdleStop == true, "\(error)")
+        }
+        XCTAssertFalse(smc.writes(to: "F0md").contains([1]))
+        XCTAssertFalse(smc.writes(to: "F0Tg").contains(f(3200)), "no target either: the takeover stopped before it")
+        XCTAssertFalse(writer.isOwned(0), "handed back to macOS")
+        XCTAssertEqual(smc.byte("F0md"), 3)
+    }
+
+    /// The firmware reverts the first manual write and macOS idle-stops the fan before the retry:
+    /// the retry reads the mode first and writes nothing.
+    func testModeRetryReadsTheModeFirstAndStopsAtIdleStop() throws {
+        let smc = MockSMC.appleSilicon()
+        // macOS idle-stops the fan while the writer waits between two attempts.
+        var idleStopDuringBackoff = false
+        let writer = FanWriter(smc: smc, topology: FanTopology.discover(smc: smc), sleep: { _ in
+            if idleStopDuringBackoff { smc.setUInt8("F0md", 3, attributes: 0xd0) }
+        })
+        try writer.takeover(fan: 0, rpm: 3000)
+        smc.setUInt8("F0md", 0, attributes: 0xd0)           // the OS took it back to auto
+        smc.clearWrites()
+        smc.behavior = { key, bytes, _ in key == "F0md" && bytes == [1] ? .ignore : .apply }
+        idleStopDuringBackoff = true
+
+        XCTAssertEqual(writer.reassert(fan: 0, now: 0), .correctionFailed(FanWriterError.modeRejected(fan: 0, detail: FanWriter.idleStopDetail).description))
+        XCTAssertEqual(smc.writes(to: "F0md").filter { $0 == [1] }.count, 1, "the retry read mode 3 and wrote nothing")
+        XCTAssertEqual(smc.byte("F0md"), 3)
+        XCTAssertFalse(writer.isOwned(0), "handed back to macOS")
+        XCTAssertFalse(smc.writes(to: "F0Tg").contains(f(3000)), "no target written over mode 3")
+    }
+
+    /// A new takeover with an unreadable mode writes nothing: unknown is not auto.
+    func testUnreadableModeIsNeverTreatedAsAuto() throws {
+        let smc = MockSMC.appleSilicon()
+        let (writer, _) = makeWriter(smc)
+        smc.set("F0md", type: .ui16, attributes: 0xD0, bytes: [0, 0])   // reads, but not as a mode byte
+        XCTAssertThrowsError(try writer.takeover(fan: 0, rpm: 3000)) { error in
+            XCTAssertEqual(error as? FanWriterError, .modeRejected(fan: 0, detail: FanWriter.modeUnreadableDetail))
+        }
+        XCTAssertTrue(smc.writes.isEmpty)
+        XCTAssertFalse(writer.isOwned(0))
+
+        // Owned, then the mode stops reading: a retarget that needs a mode write refuses as well.
+        smc.setUInt8("F0md", 0, attributes: 0xd0)
+        try writer.takeover(fan: 0, rpm: 3000)
+        smc.set("F0md", type: .ui16, attributes: 0xD0, bytes: [0, 0])
+        smc.clearWrites()
+        XCTAssertThrowsError(try writer.takeover(fan: 0, rpm: 3500))
+        XCTAssertTrue(smc.writes(to: "F0md").isEmpty)
+    }
+
+    /// The status reading and the app's reader report an unreadable mode as unknown, not auto.
+    func testUnreadableModeReadsAsUnknownInTheStatusReading() throws {
+        let smc = MockSMC.appleSilicon()
+        let topology = FanTopology.discover(smc: smc)
+        smc.set("F0md", type: .ui16, attributes: 0xD0, bytes: [0, 0])
+        let reading = try FanKeyReader.reading(smc: smc, fan: XCTUnwrap(topology.fan(0)))
+        XCTAssertEqual(reading.mode, FanReading.unknownMode)
+        XCTAssertFalse(reading.isModeKnown)
+        XCTAssertEqual(CLISupport.modeText(reading.mode), "mode unreadable")
     }
 
     func testReleaseAllContinuesAfterAFailure() throws {

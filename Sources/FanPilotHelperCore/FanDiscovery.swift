@@ -228,13 +228,15 @@ public enum FanKeyReader {
         return (lower, upper)
     }
 
-    /// A full reading. `mode` is the mode byte (0 auto, 1 manual) or, on Intel, the fan's `FS! ` bit.
+    /// A full reading. `mode` is the mode byte (0 auto, 1 manual, 3 idle stop) or, on Intel, the
+    /// fan's `FS! ` bit; `FanReading.unknownMode` if it cannot be read (never assumed to be auto).
     public static func reading(smc: SMCClient, fan: FanInfo) throws -> FanReading {
         let actual = try readRPM(smc: smc, fan: fan.index, suffix: .actual)
         let target = try readRPM(smc: smc, fan: fan.index, suffix: .target)
         let (lower, upper) = try limits(smc: smc, fan: fan.index)
         return FanReading(index: fan.index, actualRPM: actual, targetRPM: target,
-                          mode: Int(mode(smc: smc, fan: fan) ?? 0), minRPM: lower, maxRPM: upper)
+                          mode: mode(smc: smc, fan: fan).map(Int.init) ?? FanReading.unknownMode,
+                          minRPM: lower, maxRPM: upper)
     }
 
     /// The fan's current mode: the mode byte, or 0/1 from the `FS! ` bit. Nil if unreadable.

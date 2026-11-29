@@ -41,6 +41,21 @@ final class FanReaderTests: XCTestCase {
         XCTAssertTrue(smc.writes.isEmpty, "reading never writes")
     }
 
+    /// An unreadable mode key is unknown, not auto (0): auto would invite a takeover of a fan that
+    /// may be in macOS's idle stop.
+    func testUnreadableModeIsUnknownNotAuto() throws {
+        let smc = InMemorySMC.appleSiliconFixture()
+        let reader = FanReader(smc: smc, model: "Mac17,8")
+        try reader.discover()
+        smc.remove("F0md")
+        let readings = reader.readAll()
+        XCTAssertEqual(readings[0].mode, FanReading.unknownMode)
+        XCTAssertFalse(readings[0].isModeKnown)
+        XCTAssertFalse(readings[0].isManual)
+        XCTAssertEqual(readings[1].mode, 0)
+        XCTAssertTrue(readings[1].isModeKnown)
+    }
+
     func testFanNames() {
         XCTAssertEqual(FanNaming.names(count: 1, model: "Mac17,8"), ["Main Fan"])
         XCTAssertEqual(FanNaming.names(count: 2, model: "Mac17,8"), ["Left Side", "Right Side"])
