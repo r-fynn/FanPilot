@@ -60,20 +60,115 @@ final class HoldPolicyTests: XCTestCase {
         }
     }
 
-    func testSwitchingToBatteryReleasesAfterTheReleaseDelay() {
+    func testSwitchingToBatteryReleasesAfterTheGraceAndTheReleaseDelay() {
         var h = harness(curvePolicy())
         for t in 0...20 { h.step(to: Double(t), temp: 30) }
         h.powerSource = .battery
+        let grace = Int(FanController.adapterGraceSeconds)
         var released: Int?
-        for t in 21...60 {
+        for t in 21...(20 + grace + 40) {
             let out = h.step(to: Double(t), temp: 30)
-            XCTAssertEqual(out.driver(forFan: 0), .idle)
+            if t < 20 + grace {
+                XCTAssertEqual(out.driver(forFan: 0), .hold, "still held within the grace, t=\(t)")
+                XCTAssertFalse(allAuto(out), "t=\(t)")
+            } else if t > 20 + grace {
+                XCTAssertEqual(out.driver(forFan: 0), .idle, "t=\(t)")
+            }
             if released == nil, allAuto(out) { released = t }
         }
         let delay = Int(fastBoost.releaseDelaySeconds)
         XCTAssertNotNil(released)
-        XCTAssertLessThanOrEqual(released ?? 99, 21 + delay + 2)
-        XCTAssertGreaterThan(released ?? 0, 21, "it eases first rather than dropping at once")
+        XCTAssertLessThanOrEqual(released ?? 999, 20 + grace + delay + 2)
+        XCTAssertGreaterThan(released ?? 0, 20 + grace, "it eases first rather than dropping at once")
+    }
+
+    /// 2026-11-28 01:19-01:29: the charger connection dropped for a few seconds several times.
+    func testBriefAdapterDropsNeverRelease() {
+        var h = harness(curvePolicy())
+        var t = 0
+        func run(_ seconds: Int, on source: PowerSource) {
+            h.powerSource = source
+            for _ in 0..<seconds {
+                t += 1
+                let out = h.step(to: Double(t), temp: 30)
+                XCTAssertFalse(out.directives.contains { $0.command == .auto }, "t=\(t) on \(source)")
+                XCTAssertEqual(out.driver(forFan: 0), .hold, "t=\(t)")
+            }
+        }
+        run(20, on: .adapter)
+        for _ in 0..<5 {
+            run(10, on: .battery)
+            run(30, on: .adapter)
+        }
+        run(Int(FanController.adapterGraceSeconds) - 5, on: .battery)
+    }
+
+    func testTheGraceOnlyFollowsTheAdapterAndAResetEndsIt() {
+        var h = harness(curvePolicy())
+        for t in 0...10 { h.step(to: Double(t), temp: 30) }
+        h.controller.reset()                 // wake, reconnect: the controller starts afresh
+        h.powerSource = .battery
+        for t in 11...40 {
+            let out = h.step(to: Double(t), temp: 30)
+            XCTAssertTrue(allAuto(out), "no adapter seen since the reset, t=\(t)")
+            XCTAssertEqual(out.driver(forFan: 0), .idle)
+        }
+    }
+
+    // MARK: Floor as the least speed on the adapter
+
+    /// The owner's "a touch above minimum": with a term that asks for less, the floor still wins.
+    func testFloorIsTheLeastSpeedOnTheAdapterEvenUnderASmallDemand() {
+        var p = curvePolicy()
+        p.hold.floorPercent = 5
+        var h = harness(p)
+        var out = h.step(to: 0, temp: 41)      // curve: 2.5 %
+        for t in 1...30 { out = h.step(to: Double(t), temp: 41) }
+        XCTAssertEqual(out.curvePercent ?? 0, 2.5, accuracy: 0.01)
+        XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(RPMMath.rpm(forPercent: 5, limits: TestFans.leftLimits)))
+        XCTAssertEqual(out.driver(forFan: 0), .hold)
+        for t in 31...60 { out = h.step(to: Double(t), temp: 30) }   // nothing asks
+        XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(RPMMath.rpm(forPercent: 5, limits: TestFans.leftLimits)))
+        for t in 61...120 { out = h.step(to: Double(t), temp: 60) }  // curve 50 % > floor
+        XCTAssertEqual(out.driver(forFan: 0), .curve(source: .highestCPU, tempC: 60))
+        XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(RPMMath.rpm(forPercent: 50, limits: TestFans.leftLimits)))
+    }
+
+    func testFloorDoesNotApplyOnBattery() {
+        var p = curvePolicy()
+        p.hold.floorPercent = 5
+        var h = harness(p)
+        h.powerSource = .battery
+        var out = h.step(to: 0, temp: 41)
+        for t in 1...30 { out = h.step(to: Double(t), temp: 41) }
+        XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(RPMMath.rpm(forPercent: 2.5, limits: TestFans.leftLimits)))
+        XCTAssertEqual(out.driver(forFan: 0), .curve(source: .highestCPU, tempC: 41))
+    }
+
+    /// The thermal term at idle sits below a 5 % floor: the floor holds, and the trim's integral
+    /// does not wind down meanwhile.
+    func testFloorWithSmartCoolingAtIdle() {
+        var p = curvePolicy(source: .highest)
+        p.powerFloor = PowerFloorSettings()
+        p.hold.floorPercent = 5
+        var h = harness(p)
+        h.powerW = 8.3        // baseline 23 %, trimmed by the full -20 % for a chip far below target
+        var out = h.step(to: 0, temp: 40)
+        for t in 1...300 { out = h.step(to: Double(t), temp: 40) }
+        XCTAssertEqual(out.powerFloorPercent ?? 0, 3, accuracy: 0.05, "the thermal term asks for less than the floor")
+        XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(RPMMath.rpm(forPercent: 5, limits: TestFans.leftLimits)))
+        XCTAssertEqual(out.driver(forFan: 0), .hold)
+    }
+
+    /// A released fan (macOS spinning it, mode 0) is taken by the hold at once: waiting out the
+    /// engage delay gives macOS the time to idle-stop it, after which it cannot be taken.
+    func testTheHoldTakesAReleasedFanWithoutTheEngageDelay() {
+        var p = curvePolicy()
+        p.boost.engageDelaySeconds = 20
+        var h = harness(p)
+        let out = h.step(to: 0, temp: 30)
+        XCTAssertEqual(out.directives.map(\.command), [.rpm(1350), .rpm(1350)])
+        XCTAssertEqual(out.driver(forFan: 0), .hold)
     }
 
     func testHoldCanBeSwitchedOff() {

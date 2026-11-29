@@ -127,8 +127,10 @@ public struct ControllerOutput: Equatable, Sendable {
 /// demand (`BatteryDemand`, with its trend lookahead), the power feedforward demand
 /// (`FeedforwardEngine`) and the thermal term (`ThermalEngine`: SoC power baseline plus a bounded PI
 /// trim on the chip's `highest` towards `PowerFloorSettings.targetC`; its danger rule snaps to full
-/// speed when the chip is at `dangerC` and rising). With all of them nil the fan is held at `Policy.hold.floorPercent` on the
-/// power adapter, or on battery eased to its minimum and released as usual. A fan macOS has stopped
+/// speed when the chip is at `dangerC` and rising). On the power adapter (and for `adapterGraceSeconds`
+/// after leaving it) `Policy.hold.floorPercent` is the least such a fan gets, also with all of them
+/// nil, and the hold takes a released fan without the engage delay; on battery a fan nothing asks
+/// for is eased to its minimum and released as usual. A fan macOS has stopped
 /// at idle (`FanInput.idleStopped`) is left alone until macOS spins it, unless we already follow it. A released fan is taken over only
 /// once that demand has lasted `BoostSettings.engageDelaySeconds`.
 ///
@@ -185,6 +187,12 @@ public struct FanController: Sendable {
     /// 7400 -> 2604 RPM) and then picks its own speed: a lurch either way.
     public static let handBackSeconds: Double = 8
 
+    /// The adapter hold (`Policy.hold`) outlasts a switch to battery by this long, so a flapping
+    /// charger connection (seen: several 1-10 s drops within ten minutes) does not hand the fans to
+    /// macOS, which idle-stops them and the next hold cannot take them back. Only after the Mac was on
+    /// the adapter since the last `reset`: starting on battery holds nothing.
+    public static let adapterGraceSeconds: TimeInterval = 60
+
     private struct FanState: Sendable {
         var mode: ControlMode?
         var follower = DemandFollower()
@@ -205,6 +213,8 @@ public struct FanController: Sendable {
     private var fanStates: [Int: FanState] = [:]
     private var blindSince: TimeInterval?
     private var emergencyActive = false
+    /// Last update on the adapter (for `adapterGraceSeconds`).
+    private var adapterSeenAt: TimeInterval?
 
     public init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
@@ -223,6 +233,7 @@ public struct FanController: Sendable {
         fanStates.removeAll()
         blindSince = nil
         emergencyActive = false
+        adapterSeenAt = nil
     }
 
     /// The last command may not have reached the helper (send failed, reconnect, helper reports
@@ -257,6 +268,13 @@ public struct FanController: Sendable {
             blindSince = now
         }
         let sensorsLost = blindSince.map { now - $0 >= configuration.blindTimeoutSeconds } ?? false
+
+        // The adapter hold, with its grace period after a switch to battery.
+        if powerSource == .adapter { adapterSeenAt = now }
+        let hold = policy.hold.normalized()
+        let holdsOnAdapter = hold.onAdapter
+            && (powerSource == .adapter || adapterSeenAt.map { now - $0 < Self.adapterGraceSeconds } ?? false)
+        let holdFloor = min(hold.floorPercent, autoCap)
 
         // Pass 1: which fans we control and in which mode; per-fan state on mode changes.
         var modes: [Int: ControlMode] = [:]
@@ -440,34 +458,42 @@ public struct FanController: Sendable {
                         if let p = powerFloorPercent, p > (best?.percent ?? -1) {
                             best = (p, .thermal(watts: thermalOutput.averageW ?? 0, tempC: thermalOutput.tempC))
                         }
-                        if let candidate = thermalOutput.candidate, candidate >= (others ?? 0) {
-                            // The thermal term decides (a 0 % candidate decides "nothing").
-                            if candidate < min(autoCap, 100) { nextGate.up = true }
-                            if candidate > 0 { nextGate.down = true }
-                        }
+                        var resolved: Double?
+                        var resolvedDriver = DemandDriver.idle
                         if let best {
                             // Ceiling for automatic speed.
                             if best.percent > autoCap {
-                                demand = autoCap
-                                driver = .ceiling(percent: autoCap)
+                                resolved = autoCap
+                                resolvedDriver = .ceiling(percent: autoCap)
                             } else {
-                                demand = best.percent
-                                driver = best.driver
+                                resolved = best.percent
+                                resolvedDriver = best.driver
                             }
-                        } else if policy.hold.normalized().onAdapter && powerSource == .adapter {
-                            // Nothing asks for the fan: keep it running at the floor on the adapter.
-                            demand = min(policy.hold.normalized().floorPercent, autoCap)
-                            driver = .hold
-                        } else {
-                            driver = .idle
                         }
+                        // On the adapter the hold floor is the least the fan gets: with nothing asking,
+                        // and also under a term that asks for less.
+                        let floored = holdsOnAdapter && (resolved ?? -1) < holdFloor
+                        if floored {
+                            resolved = holdFloor
+                            resolvedDriver = .hold
+                        }
+                        if let candidate = thermalOutput.candidate, candidate >= (others ?? 0) {
+                            // The thermal term decides (a 0 % candidate decides "nothing"). Under the
+                            // floor its integral must not wind further down.
+                            if candidate < min(autoCap, 100) { nextGate.up = true }
+                            if candidate > 0, !floored { nextGate.down = true }
+                        }
+                        demand = resolved
+                        driver = resolvedDriver
                     }
                     drivers[index] = driver
                     command = state.follower.update(
                         demandPercent: demand, limits: fan.limits,
                         startRPM: Self.takeoverStartRPM(state: state, fan: fan),
                         parameters: parameters, now: now, snapUp: emergency || (thermalOutput.danger && !lost),
-                        skipEngageDelay: powerFloorPercent != nil && !lost)
+                        // The adapter hold is a steady state, not a blip to wait out: a fan macOS is
+                        // still spinning is taken before it can be idle-stopped.
+                        skipEngageDelay: (powerFloorPercent != nil && !lost) || driver == .hold)
                     goal = state.follower.goalRPM
                 }
             }
