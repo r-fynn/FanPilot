@@ -165,26 +165,55 @@ public final class HelperEngine {
 
     public var isShuttingDown: Bool { shuttingDown }
 
-    /// `kIOMessageSystemWillSleep`: fans go back to auto before the machine sleeps (SPEC 4.5 #5).
+    /// `kIOMessageSystemWillSleep`: fans go back to auto before the machine sleeps (SPEC 4.5 #5),
+    /// except on the adapter: a fan held in manual mode is parked at its minimum instead (see
+    /// `Hold.parked`). Released, macOS idle-stops it during the sleep and it is still in mode 3 at
+    /// wake, where no controller may take it over: the chip then reaches ~95 C under the next load
+    /// before macOS spins the fan. A client that wants its fans back in system control for the sleep
+    /// says so with `auto` (the app does, unless it holds the fans on the adapter).
     public func systemWillSleep() {
         HelperLog.info("system will sleep")
-        releaseEverything(reason: "system sleep")
-        writer.resetFtstIfDue(now: clock(), force: true)
+        let now = clock()
+        var parked: Set<Int> = []
+        if config.guardEnabled, failsafe.state == .normal, onACPower() {
+            for fan in holds.keys.sorted() {
+                guard let hold = holds[fan], writer.isOwned(fan), writer.ownership(of: fan)?.releasePending != true,
+                      let info = topology.fan(fan), info.backend.canControl, isManual(info) else { continue }
+                if park(fan: fan, info: info, since: hold.since, now: now, reason: "system sleep") { parked.insert(fan) }
+            }
+        }
+        for fan in Array(holds.keys) where !parked.contains(fan) { holds[fan] = nil }
+        for fan in writer.ownedFans where !parked.contains(fan) { writer.release(fan: fan, reason: "system sleep") }
+        writer.resetFtstIfDue(now: now, force: true)   // not while a fan is parked (it needs the unlock)
         failsafe.reset()
         writer.emergency = false
         guardCoolSince = nil
+        batterySince = nil
     }
 
     /// `kIOMessageSystemHasPoweredOn`: undo anything the firmware left in manual mode right away
     /// (a mode-byte read plus, only if needed, a write of 0), and schedule the fan re-discovery a few
-    /// seconds later. The client re-takes control itself.
+    /// seconds later. The client re-takes control itself. A fan parked for the sleep stays parked if
+    /// it is still in manual mode; if the firmware changed its mode meanwhile it is let go without a
+    /// mode write (the SMC is unreliable right after wake: no manual-mode write now).
     public func systemDidWake() {
         HelperLog.info("system did wake")
         failsafe.reset()
         writer.emergency = false
         lastHotReading = nil
         lastHotSampleAt = nil
-        let touched = writer.releaseStaleState(reason: "wake")
+        for fan in holds.keys.sorted() {
+            guard let info = topology.fan(fan), writer.isOwned(fan), isManual(info) else {
+                holds[fan] = nil
+                if writer.isOwned(fan) {
+                    HelperLog.warning("wake: parked fan \(fan) is no longer in manual mode; leaving it to the system")
+                    writer.release(fan: fan, reason: "wake: no longer in manual mode")
+                }
+                continue
+            }
+            HelperLog.info("wake: fan \(fan) is still parked at minimum")
+        }
+        let touched = writer.releaseStaleState(reason: "wake", keeping: Set(holds.keys))
         if !touched.isEmpty { HelperLog.warning("wake: returned fans \(touched) to auto") }
         hotSet.refresh()
         rediscoveryAttempts = 0
@@ -549,6 +578,7 @@ public final class HelperEngine {
             status.fault = writer.fault(of: info.index)?.rawValue
             status.fbad = writer.fbadFlag(fan: info.index)
             status.guardHold = hold?.guardSince != nil ? true : nil
+            status.parked = hold?.guardSince != nil && hold?.parked == true ? true : nil
             fans.append(status)
         }
         var dict: Int?
@@ -840,7 +870,7 @@ public final class HelperEngine {
         if config.guardEnabled, !shuttingDown, failsafe.state == .normal, onACPower(),
            writer.isOwned(fan), writer.ownership(of: fan)?.releasePending != true,
            let info = topology.fan(fan), info.backend.canControl, isManual(info) {
-            park(fan: fan, info: info, since: previous.since, now: now, reason: reason)
+            park(fan: fan, info: info, since: previous.since, now: now, reason: "\(reason) while cool")
             return
         }
         // 6. Today's behaviour.
@@ -849,18 +879,27 @@ public final class HelperEngine {
         writer.release(fan: fan, reason: reason)
     }
 
-    /// Retargets an owned manual fan to its minimum and marks it as a parked guard hold.
-    private func park(fan: Int, info: FanInfo, since: TimeInterval, now: TimeInterval, reason: String) {
+    /// Retargets an owned manual fan to its minimum and marks it as a parked guard hold. The helper
+    /// does not know the app's hold floor (`Policy.hold.floorPercent`); the minimum is the floor here.
+    @discardableResult
+    private func park(fan: Int, info: FanInfo, since: TimeInterval, now: TimeInterval, reason: String) -> Bool {
         do {
             try writer.takeover(fan: fan, rpm: info.minRPM)
             holds[fan] = Hold(owner: nil, clientRPM: nil, leaseExpiry: nil, since: since, guardSince: now, parked: true)
-            HelperLog.info("fan \(fan): \(reason) while cool on the adapter; parked at minimum (not released into idle stop)")
+            HelperLog.info("fan \(fan): \(reason) on the adapter; parked at minimum (not released into idle stop)")
+            return true
         } catch {
             recordError("guard could not park fan \(fan) at minimum: \(error)")
             holds[fan] = nil
             writer.release(fan: fan, reason: "guard could not park: \(error)")
+            return false
         }
     }
+
+    /// A parked fan outlasts a switch to battery by this long (a flapping charger connection).
+    public static let parkedBatteryGraceSeconds: TimeInterval = 60
+    /// Since when the Mac has been on battery while a fan was parked (nil: on the adapter).
+    private var batterySince: TimeInterval?
 
     /// Tick step: ends guard holds once the hot set has stayed cool (or the time limit passed) and
     /// keeps the rest at maximum. Does nothing while the failsafe is hot: it holds maximum itself.
@@ -868,6 +907,7 @@ public final class HelperEngine {
         let guards = holds.keys.sorted().filter { holds[$0]?.guardSince != nil }
         if guards.isEmpty {
             guardCoolSince = nil
+            batterySince = nil
             return
         }
         guard !failsafe.isHot else { return }
@@ -878,18 +918,24 @@ public final class HelperEngine {
         }
         let cooled = guardCoolSince.map { now - $0 >= config.guardCoolSeconds } ?? false
         let hot = (lastHotReading?.maxTempC).map { $0 >= config.guardHoldAboveC } ?? false
+        if onACPower() {
+            batterySince = nil
+        } else if batterySince == nil {
+            batterySince = now
+        }
+        let batteryLong = batterySince.map { now - $0 >= Self.parkedBatteryGraceSeconds } ?? false
         for fan in guards {
             guard let since = holds[fan]?.guardSince, let parked = holds[fan]?.parked else { continue }
             if now - since >= config.guardMaxSeconds {
                 holds[fan] = nil
                 writer.release(fan: fan, reason: "guard: time limit")
             } else if parked {
-                // Parked at minimum: escalate to maximum when the Mac gets hot; leave it when on battery.
+                // Parked at minimum: escalate to maximum when the Mac gets hot; leave it after a minute on battery.
                 if hot {
                     holds[fan]?.parked = false    // falls through to the retarget to maximum below
                     HelperLog.warning("fan \(fan): parked fan, hot set reached \(Int(config.guardHoldAboveC)) C; guard raises it to maximum")
                 } else {
-                    if !onACPower() {
+                    if batteryLong {
                         holds[fan] = nil
                         writer.release(fan: fan, reason: "guard: parked fan released on battery")
                     }

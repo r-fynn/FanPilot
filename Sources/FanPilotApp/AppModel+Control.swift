@@ -153,7 +153,8 @@ extension AppModel {
     /// Fan problems, guard holds and the notification for a new fault episode, from a status reply.
     private func updateFanProblems(_ status: StatusReply) {
         let problems = Self.fanProblemTexts(status.fans)
-        let held = status.fans.contains { $0.guardHold == true }
+        // A parked fan (minimum, on the adapter) is not the warm guard hold the banner describes.
+        let held = status.fans.contains { $0.guardHold == true && $0.parked != true }
         if problems != fanProblems { fanProblems = problems }
         if held != guardHeld { guardHeld = held }
         if problems.isEmpty {

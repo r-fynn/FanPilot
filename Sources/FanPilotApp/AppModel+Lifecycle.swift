@@ -63,6 +63,14 @@ extension AppModel {
     }
 
     func systemWillSleep() {
+        if keepsFansOnAdapter {
+            // Not handed back on the adapter, whatever `turnOffFanControlForSleep` says: the helper
+            // parks the fans at minimum for the sleep. Released, macOS idle-stops them and they are
+            // still stopped at wake, where FanPilot may not take them over (mode 3).
+            controlSuspended = true
+            client.forgetOwnership()     // the helper owns them while parked; no "lost control" notice
+            return
+        }
         guard settings.turnOffFanControlForSleep else { return }
         // Hand the fans back before the Mac sleeps (the helper does the same on its side).
         controlSuspended = true
@@ -74,7 +82,9 @@ extension AppModel {
         // (SPEC 3.5, 4.6), then re-enumerate sensors and re-apply the policy.
         monitor?.noteDidWake()
         controlSuspended = true
-        resetController(releasingFans: false)   // the helper released everything when the Mac went to sleep
+        // The helper released the fans when the Mac went to sleep, or parked them (adapter hold): a
+        // fresh controller takes parked fans over again on its first tick.
+        resetController(releasingFans: false)
         clearCommandFailures()
         // The last sample is from before the sleep. Sample age is measured in system uptime, which does
         // not advance while asleep, so an hours-old 85 C reading would still look a few seconds old and
@@ -129,7 +139,7 @@ extension AppModel {
         monitor?.stop()
         power.stop()
         hotKeys.configure(showWindow: nil, toggleMenu: nil)
-        if parksFansOnQuit {
+        if keepsFansOnAdapter {
             // Leave the fans with the helper: it parks them at minimum (or keeps them at maximum when
             // warm) instead of handing them into macOS's idle stop, which the next launch cannot take
             // back from until macOS spins the fans again.
@@ -139,8 +149,9 @@ extension AppModel {
         }
     }
 
-    /// Quitting in a temperature-driven mode on the adapter with "keep fans running" on.
-    var parksFansOnQuit: Bool {
+    /// A temperature-driven mode on the adapter with "keep fans running" on: quitting and sleeping
+    /// leave the fans with the helper, which parks them, instead of handing them to macOS.
+    var keepsFansOnAdapter: Bool {
         let policy = settings.policy
         guard policy.hold.onAdapter, powerSource == .adapter else { return false }
         return policy.perFan.contains { [.boost, .curve, .target].contains($0.mode) }

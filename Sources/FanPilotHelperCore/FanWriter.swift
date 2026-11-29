@@ -525,10 +525,12 @@ public final class FanWriter {
     /// This deliberately does not look at `topology.controllableFans`. Writing mode 0 is always safe,
     /// and the fans that discovery distrusts (an unreadable limit, FBAD, a missing target key) are
     /// exactly the ones that may be stuck in manual mode.
+    /// - Parameter keeping: owned fans the caller still holds on purpose (fans parked over a sleep).
     @discardableResult
-    public func releaseStaleState(reason: String) -> [Int] {
+    public func releaseStaleState(reason: String, keeping: Set<Int> = []) -> [Int] {
         var touched: [Int] = []
-        for index in recoveryIndices() where forceRelease(fan: index, reason: reason) != nil {
+        for index in recoveryIndices() where !(keeping.contains(index) && owned[index] != nil)
+            && forceRelease(fan: index, reason: reason) != nil {
             touched.append(index)
         }
         if owned.isEmpty,

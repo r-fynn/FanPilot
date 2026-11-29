@@ -96,7 +96,7 @@ struct SmartCoolingView: View {
     private func holdGroup(_ hold: HoldSettings) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Toggle("Keep fans running on power adapter", isOn: Binding(get: { hold.onAdapter }, set: { v in model.updateHold { $0.onAdapter = v } }))
-                .help("Instead of handing the fans back to macOS (which may stop them) when nothing asks for cooling, keep them at this speed.")
+                .help("Instead of handing the fans back to macOS (which may stop them) when nothing asks for cooling, keep them at least at this speed. Also through sleep and after quitting FanPilot (the helper keeps them at minimum), and for a minute after the adapter is unplugged.")
             if hold.onAdapter {
                 percentRow("Floor", value: hold.floorPercent) { v in model.updateHold { $0.floorPercent = v } }
             }

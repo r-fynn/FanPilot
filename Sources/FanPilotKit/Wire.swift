@@ -273,6 +273,10 @@ public struct FanStatus: Hashable, Sendable, Codable, Identifiable {
     /// The helper holds this fan at maximum as a guard hold (its client vanished while warm).
     /// Absent from older helpers and when false.
     public var guardHold: Bool?
+    /// The guard hold is a parked one: the helper keeps the fan at its minimum on the adapter (its
+    /// client went away while cool, or the Mac slept) so macOS cannot idle-stop it. Absent from older
+    /// helpers and when false.
+    public var parked: Bool?
 
     public var id: Int { index }
 

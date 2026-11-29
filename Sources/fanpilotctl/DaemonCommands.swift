@@ -38,12 +38,16 @@ enum DaemonCommands {
             print(CLISupport.row([
                 "\(fan.index)", name, CLISupport.rpmText(fan.minRPM), CLISupport.rpmText(fan.maxRPM),
                 CLISupport.rpmText(fan.actualRPM), CLISupport.rpmText(fan.targetRPM), CLISupport.modeText(fan.mode),
-                fan.releasePending == true ? "pending" : (fan.guardHold == true ? "guard" : (fan.owned ? "yes" : "no")),
+                fan.releasePending == true ? "pending" : (fan.parked == true ? "parked" : (fan.guardHold == true ? "guard" : (fan.owned ? "yes" : "no"))),
                 fan.owned && fan.releasePending != true ? String(format: "%.0f s", fan.leaseRemainS) : "-",
             ], widths: widths))
         }
         for fan in status.fans where fan.guardHold == true {
-            print("fan \(fan.index): guard hold (controller gone while warm); `fanpilotctl auto` releases it")
+            if fan.parked == true {
+                print("fan \(fan.index): parked at minimum on the adapter (no controller, or the Mac slept); `fanpilotctl auto` releases it")
+            } else {
+                print("fan \(fan.index): guard hold (controller gone while warm); `fanpilotctl auto` releases it")
+            }
         }
         // A pending release is a fan the helper cannot hand back; a fault is the watchdog's finding.
         for fan in status.fans where fan.releasePending == true || fan.fault != nil || fan.fbad == true {

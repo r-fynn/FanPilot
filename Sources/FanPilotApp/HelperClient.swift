@@ -132,6 +132,12 @@ final class HelperClient: @unchecked Sendable {
         }
     }
 
+    /// The helper takes our fans on purpose (it parks them for a sleep): forget them, so the next
+    /// heartbeat does not report them as lost.
+    func forgetOwnership() {
+        queue.async { [self] in ownedExpected.removeAll() }
+    }
+
     // MARK: Commands
 
     /// Sends what the controller decided: `.rpm` becomes `set` (taking over the fan if needed, and

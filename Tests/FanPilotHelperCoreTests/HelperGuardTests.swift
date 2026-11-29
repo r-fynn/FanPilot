@@ -521,13 +521,110 @@ final class HelperParkTests: XCTestCase {
         XCTAssertEqual(h.smc.float("F0Tg"), Float(h.engine.fanWriter.topology.fan(0)?.minRPM ?? 0), "cool on adapter: parked again, not released")
     }
 
-    func testAParkedFanIsReleasedWhenTheMacGoesOnBattery() {
+    func testAParkedFanIsReleasedAfterAMinuteOnBattery() {
         let h = parkedHarness()
         h.engine.connectionClosed(1)
         h.onAC = false
-        h.run(2)
+        h.run(Int(HelperEngine.parkedBatteryGraceSeconds) - 5)
+        XCTAssertEqual(h.smc.byte("F0md"), 1, "a brief unplug keeps the parking")
+        h.run(10)
         XCTAssertEqual(h.smc.byte("F0md"), 0)
         XCTAssertTrue(h.engine.holdList.isEmpty)
+    }
+
+    /// 2026-11-28 01:19-01:29: several few-second drops of the charger connection.
+    func testAFlappingAdapterKeepsTheParking() {
+        let h = parkedHarness()
+        h.engine.connectionClosed(1)
+        for _ in 0..<5 {
+            h.onAC = false
+            h.run(10)
+            h.onAC = true
+            h.run(30)
+        }
+        XCTAssertEqual(h.smc.byte("F0md"), 1)
+        XCTAssertEqual(h.smc.byte("F1md"), 1)
+        XCTAssertEqual(h.engine.holdList.count, 2)
+    }
+
+    func testStatusMarksParkedFans() {
+        let h = parkedHarness()
+        XCTAssertEqual(h.send(.status).reply.statusReply?.fans.map(\.parked), [nil, nil])
+        h.engine.connectionClosed(1)
+        h.connect(2)
+        let fans = h.send(.status, from: 2).reply.statusReply?.fans
+        XCTAssertEqual(fans?.map(\.parked), [true, true])
+        XCTAssertEqual(fans?.map(\.guardHold), [true, true])
+    }
+
+    // MARK: Sleep on the adapter
+
+    /// 2026-11-29: every sleep released the fans; macOS idle-stopped them and they were still in mode 3
+    /// after wake, where FanPilot may not take them, so no hold came back until a load made macOS spin them.
+    func testSleepOnTheAdapterParksHeldFansAndWakeKeepsThem() {
+        let h = parkedHarness()
+        h.engine.systemWillSleep()
+        XCTAssertEqual(h.smc.byte("F0md"), 1, "parked, not released into idle stop")
+        XCTAssertEqual(h.smc.byte("F1md"), 1)
+        XCTAssertEqual(h.smc.float("F0Tg"), Float(h.engine.fanWriter.topology.fan(0)?.minRPM ?? 0))
+        XCTAssertEqual(h.send(.heartbeat(ttl: nil)).reply.heartbeatOwned, [], "the helper holds them now, not the client")
+
+        h.engine.systemDidWake()
+        XCTAssertEqual(h.smc.byte("F0md"), 1, "wake leaves a parked fan in manual mode")
+        h.run(10)
+        XCTAssertEqual(h.smc.byte("F0md"), 1)
+        XCTAssertEqual(h.engine.holdList.count, 2)
+
+        // The app's fresh controller takes them over again.
+        XCTAssertTrue(h.send(.set(fan: 0, rpm: 2500, ttl: nil)).reply.ok)
+        XCTAssertEqual(h.smc.float("F0Tg"), 2500)
+        XCTAssertEqual(h.send(.heartbeat(ttl: nil)).reply.heartbeatOwned, [0])
+    }
+
+    func testSleepOnBatteryStillReleases() {
+        let h = parkedHarness()
+        h.onAC = false
+        h.engine.systemWillSleep()
+        XCTAssertEqual(h.smc.byte("F0md"), 0)
+        XCTAssertEqual(h.smc.byte("F1md"), 0)
+        XCTAssertTrue(h.engine.holdList.isEmpty)
+    }
+
+    func testSleepWithTheGuardDisabledStillReleases() {
+        let h = EngineHarness(hot: StubHotSet(45), config: .unguarded)
+        h.onAC = true
+        h.connect(1)
+        XCTAssertTrue(h.send(.set(fan: 0, rpm: 3000, ttl: nil)).reply.ok)
+        h.engine.systemWillSleep()
+        XCTAssertEqual(h.smc.byte("F0md"), 0)
+        XCTAssertTrue(h.engine.holdList.isEmpty)
+    }
+
+    /// The app asks for `auto` before sleeping when it does not hold the fans on the adapter. Whichever
+    /// of its request and the helper's own sleep notice comes first, the fans end up released.
+    func testAClientAutoAfterTheSleepParkingStillReleases() {
+        let h = parkedHarness()
+        h.engine.systemWillSleep()
+        XCTAssertTrue(h.send(.auto(.all)).reply.ok)
+        XCTAssertEqual(h.smc.byte("F0md"), 0)
+        XCTAssertTrue(h.engine.holdList.isEmpty)
+    }
+
+    /// If the firmware idle-stopped a parked fan during the sleep, wake lets it go without any write
+    /// of the mode byte (no manual-mode write over mode 3, and none at all while the SMC settles).
+    func testWakeLetsGoOfAParkedFanTheFirmwareIdleStopped() {
+        let h = parkedHarness()
+        h.engine.systemWillSleep()
+        h.smc.setUInt8("F0md", 3, attributes: 0xD0)
+        let before = h.smc.writes.count
+        h.engine.systemDidWake()
+        XCTAssertFalse(h.smc.writes.dropFirst(before).contains { $0.key == "F0md" }, "nothing written over mode 3")
+        XCTAssertEqual(h.smc.byte("F0md"), 3)
+        XCTAssertFalse(h.engine.fanWriter.isOwned(0))
+        XCTAssertEqual(h.engine.holdList.map(\.fan), [1], "the other fan stays parked")
+        XCTAssertEqual(h.smc.byte("F1md"), 1)
+        h.run(10)
+        XCTAssertEqual(h.smc.byte("F0md"), 3)
     }
 
     func testExplicitAutoAndANewClientBothEndTheParking() {

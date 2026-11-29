@@ -25,7 +25,7 @@ struct FanPane: View {
                     Toggle(isOn: $model.settings.turnOffFanControlForSleep) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Give the fans back to the system while the Mac sleeps")
-                            Text("On newer Macs the fans stop soon after sleep begins anyway. FanPilot resumes five seconds after wake.")
+                            Text("FanPilot resumes five seconds after wake. On the power adapter with \u{201C}Keep fans running\u{201D} on in Smart Cooling, the fans are kept at minimum through sleep instead, so macOS cannot leave them stopped.")
                                 .font(.system(size: 11)).foregroundStyle(.secondary)
                         }
                     }
