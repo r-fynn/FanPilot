@@ -5,7 +5,8 @@ import FanPilotKit
 public struct ReplaySample: Equatable, Sendable {
     public var t: TimeInterval
     public var hotSetC: Double?
-    /// Falls back to `hotSetC` when nil.
+    /// The chip's hottest reading as the live `TemperatureInputs.highest` sees it (filtered sensors,
+    /// not the hot set). nil means unknown: it is never replaced by the hot set.
     public var highestC: Double?
     public var highestCPUC: Double?
     public var batteryC: Double?
@@ -41,6 +42,8 @@ public struct ReplaySummary: Equatable, Sendable {
     public var secondsReleasedWarm: Double
     /// Percent >= 99.
     public var secondsAtFull: Double
+    /// Percent >= 90.
+    public var secondsAtOrAbove90: Double
     /// Transitions held -> released.
     public var releases: Int
     /// First sample with `socW >= 20` to the first step with percent >= 99.
@@ -71,13 +74,20 @@ public enum Replay {
         return (p, true)
     }
 
+    /// The app treats a sensor frame older than this as no data (`AppModel` uses
+    /// `max(15, 3 x interval + 5)` s); replay does the same.
+    public static let staleAfterSeconds: TimeInterval = 15
+
     /// Runs a fresh FanController over the samples at a fixed tick, holding each sample until the next.
+    /// As live: a held sample keeps its own timestamp (the engines see no new reading until the next
+    /// one) and becomes no data once older than `staleAfterSeconds`; a fan recorded as idle-stopped
+    /// by macOS is reported so (`honourIdleStop`, on by default).
     public static func run(samples: [ReplaySample], policy: Policy, powerSource: PowerSource = .adapter,
                            limits: FanLimits = FanLimits(min: 2317, max: 7826), fanCount: Int = 2,
-                           tickSeconds: TimeInterval = 1, honourIdleStop: Bool = false)
+                           tickSeconds: TimeInterval = 1, honourIdleStop: Bool = true)
         -> (steps: [ReplayStep], summary: ReplaySummary) {
         var summary = ReplaySummary(durationS: 0, secondsReleased: 0, secondsReleasedWarm: 0, secondsAtFull: 0,
-                                    releases: 0, secondsToFullAfterLoad: nil, meanPercent: 0)
+                                    secondsAtOrAbove90: 0, releases: 0, secondsToFullAfterLoad: nil, meanPercent: 0)
         guard let first = samples.first, let last = samples.last, tickSeconds > 0 else { return ([], summary) }
         let policy = effectivePolicy(policy, fanCount: fanCount).policy
         let start = first.t
@@ -94,8 +104,10 @@ public enum Replay {
             while cursor + 1 < samples.count, samples[cursor + 1].t - start <= t { cursor += 1 }
             let s = samples[cursor]
             if loadStart == nil, let w = s.socW, w >= loadW { loadStart = Swift.max(t, s.t - start) }
-            let temps = TemperatureInputs(sampledAt: t, highest: s.highestC ?? s.hotSetC,
-                                          highestCPU: s.highestCPUC, hotSetMax: s.hotSetC, battery: s.batteryC)
+            let sampledAt = s.t - start
+            let temps = t - sampledAt > staleAfterSeconds ? TemperatureInputs.none
+                : TemperatureInputs(sampledAt: sampledAt, highest: s.highestC,
+                                    highestCPU: s.highestCPUC, hotSetMax: s.hotSetC, battery: s.batteryC)
             let inputs = (0..<fanCount).map {
                 FanInput(index: $0, limits: limits, actualRPM: s.fanRPM, canControl: true,
                          idleStopped: honourIdleStop && s.idleStopped)
@@ -114,6 +126,7 @@ public enum Replay {
                 if (s.hotSetC ?? 0) >= warmC { summary.secondsReleasedWarm += tickSeconds }
                 if wasHeld { summary.releases += 1 }
             }
+            if let p = percent, p >= 90 { summary.secondsAtOrAbove90 += tickSeconds }
             if let p = percent, p >= 99 {
                 summary.secondsAtFull += tickSeconds
                 if summary.secondsToFullAfterLoad == nil, let l = loadStart { summary.secondsToFullAfterLoad = t - l }
@@ -125,8 +138,10 @@ public enum Replay {
         return (steps, summary)
     }
 
-    /// bench.py samples CSV: needs columns t, hotset, soc; uses highestCPU, battery_max, fan_rpm_mean,
-    /// fan_modes ("3;3" -> idleStopped) when present. Empty cells -> nil. Throws on a missing required column.
+    /// bench.py samples CSV: needs columns t, hotset, soc; uses highest, highestCPU, gpu_max, battery_max,
+    /// fan_rpm_mean, fan_modes ("3;3" -> idleStopped) when present. Without a `highest` column the
+    /// chip's highest is the larger of highestCPU and gpu_max (bench.py's filtered maximum), never
+    /// the hot set. Empty cells -> nil. Throws on a missing required column.
     public static func parseBenchCSV(_ text: String) throws -> [ReplaySample] {
         let lines = text.split(whereSeparator: \.isNewline).map { String($0) }
         guard let header = lines.first else { throw ReplayError.missingColumn("t") }
@@ -139,7 +154,7 @@ public enum Replay {
         }
         let tCol = try required("t"), hotCol = try required("hotset"), socCol = try required("soc")
         let cpuCol = column("highestCPU"), batCol = column("battery_max"), rpmCol = column("fan_rpm_mean"),
-            modeCol = column("fan_modes")
+            modeCol = column("fan_modes"), highestCol = column("highest"), gpuCol = column("gpu_max")
 
         var samples: [ReplaySample] = []
         for line in lines.dropFirst() {
@@ -155,7 +170,8 @@ public enum Replay {
                 let modes = cells[modeCol].split(separator: ";").map { Int($0.trimmingCharacters(in: .whitespaces)) }
                 stopped = !modes.isEmpty && modes.allSatisfy { $0 == FanStatus.idleStopMode }
             }
-            samples.append(ReplaySample(t: t, hotSetC: number(hotCol), highestCPUC: number(cpuCol),
+            let highest = number(highestCol) ?? [number(cpuCol), number(gpuCol)].compactMap { $0 }.max()
+            samples.append(ReplaySample(t: t, hotSetC: number(hotCol), highestC: highest, highestCPUC: number(cpuCol),
                                         batteryC: number(batCol), socW: number(socCol), fanRPM: number(rpmCol),
                                         idleStopped: stopped))
         }

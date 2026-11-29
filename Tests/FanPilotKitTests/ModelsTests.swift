@@ -155,7 +155,8 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(s.hysteresisC, 3)
         XCTAssertEqual(s.minHoldSeconds, 15)
         XCTAssertEqual(s.rampUpSeconds, 3)
-        XCTAssertEqual(s.rampDownSeconds, 60)
+        XCTAssertEqual(s.rampDownSeconds, 45)
+        XCTAssertEqual(s.goalDeadbandPercent, 1.5)
         XCTAssertEqual(s.releaseDelaySeconds, 90)
         XCTAssertEqual(s.engageDelaySeconds, 0)
     }
@@ -361,7 +362,8 @@ final class ModelsTests: XCTestCase {
     // MARK: Battery, feedforward and target settings
 
     func testNewSettingsDefaults() {
-        XCTAssertEqual(BatterySettings(), BatterySettings(enabled: true, startC: 35, fullC: 42, maxPercent: 60))
+        XCTAssertEqual(BatterySettings(), BatterySettings(enabled: true, startC: 30, fullC: 33, maxPercent: 100,
+                                                          lookaheadSeconds: 120, trendTauS: 180))
         XCTAssertEqual(FeedforwardSettings(), FeedforwardSettings(enabled: true, deadbandW: 8, percentPerWatt: 3,
                                                                   maxPercent: 30, fastTauS: 2, slowTauS: 30))
         XCTAssertEqual(TargetSettings(), TargetSettings(proportionalGain: 8, integralGain: 0.3, emaAlpha: 0.3))
@@ -455,45 +457,80 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(p.powerFloor, PowerFloorSettings())
         XCTAssertEqual(p.hold, HoldSettings())
         XCTAssertTrue(p.powerFloor.enabled)
-        XCTAssertEqual(p.powerFloor.startW, 8)
-        XCTAssertEqual(p.powerFloor.fullW, 14)
-        XCTAssertEqual(p.powerFloor.tauS, 3)
-        XCTAssertEqual(p.powerFloor.holdSeconds, 300)
-        XCTAssertEqual(p.powerFloor.maxPercent, 100)
+        XCTAssertEqual(p.powerFloor.tauS, 20)
+        XCTAssertEqual(p.powerFloor.points.map(\.watts), [6, 10, 17, 21])
+        XCTAssertEqual(p.powerFloor.points.map(\.percent), [0, 40, 70, 100])
+        XCTAssertEqual(p.powerFloor.targetC, 75)
+        XCTAssertEqual(p.powerFloor.trimMinPercent, -20)
+        XCTAssertEqual(p.powerFloor.trimMaxPercent, 40)
+        XCTAssertEqual(p.powerFloor.dangerC, 78)
         XCTAssertTrue(p.hold.onAdapter)
         XCTAssertEqual(p.hold.floorPercent, 0)
     }
 
     func testPolicyPowerFloorAndHoldRoundTrip() throws {
-        let policy = Policy(powerFloor: PowerFloorSettings(enabled: false, startW: 10, fullW: 20, tauS: 5,
-                                                           holdSeconds: 60, maxPercent: 80),
+        let policy = Policy(powerFloor: PowerFloorSettings(enabled: false, tauS: 5,
+                                                           points: [PowerPoint(watts: 8, percent: 0), PowerPoint(watts: 20, percent: 80)],
+                                                           targetC: 70, proportionalGain: 3, integralGain: 0.1,
+                                                           trimMinPercent: -10, trimMaxPercent: 30, dangerC: 0),
                             hold: HoldSettings(onAdapter: false, floorPercent: 25))
         let data = try JSONEncoder().encode(policy)
         let back = try JSONDecoder().decode(Policy.self, from: data)
         XCTAssertEqual(back, policy)
-        XCTAssertEqual(back.powerFloor.maxPercent, 80)
+        XCTAssertEqual(back.powerFloor.points.last?.percent, 80)
         XCTAssertEqual(back.hold.floorPercent, 25)
     }
 
+    /// The owner's stored policy from before the thermal term: the old floor's tuning (0 -> 100 % at
+    /// 6 -> 10 W, 300 s hold, 3 s average) is dropped, only the switch carries over.
+    func testOldPowerFloorJSONDecodesToTheNewDefaults() throws {
+        let old = #"{"powerFloor":{"enabled":false,"fullW":10,"holdReleaseBelowC":55,"holdSeconds":300,"maxPercent":100,"startW":6,"tauS":3}}"#
+        let p = try JSONDecoder().decode(Policy.self, from: Data(old.utf8))
+        var expected = PowerFloorSettings()
+        expected.enabled = false
+        XCTAssertEqual(p.powerFloor, expected)
+        XCTAssertEqual(p.powerFloor.tauS, 20)
+        let on = try JSONDecoder().decode(PowerFloorSettings.self, from: Data(#"{"startW":6,"fullW":10}"#.utf8))
+        XCTAssertEqual(on, PowerFloorSettings())
+    }
+
+    func testOldBatteryBoostAndCurveJSONKeepTheirValuesAndDefaultTheNewKeys() throws {
+        let old = #"{"battery":{"enabled":true,"fullC":36,"maxPercent":100,"startC":31},"boost":{"rampDownSeconds":20},"curve":{"points":[{"percent":30,"tempC":45}],"source":"highest","fallHysteresisC":3}}"#
+        let p = try JSONDecoder().decode(Policy.self, from: Data(old.utf8))
+        XCTAssertEqual(p.battery.startC, 31)
+        XCTAssertEqual(p.battery.fullC, 36)
+        XCTAssertEqual(p.battery.lookaheadSeconds, 120)
+        XCTAssertEqual(p.battery.trendTauS, 180)
+        XCTAssertEqual(p.boost.rampDownSeconds, 20)
+        XCTAssertEqual(p.boost.goalDeadbandPercent, 1.5)
+        XCTAssertEqual(p.curve.fallHysteresisC, 3)
+        let fresh = try JSONDecoder().decode(Policy.self, from: Data("{}".utf8))
+        XCTAssertEqual(fresh.battery.startC, 30)
+        XCTAssertEqual(fresh.battery.fullC, 33)
+        XCTAssertEqual(fresh.battery.maxPercent, 100)
+        XCTAssertEqual(fresh.boost.rampDownSeconds, 45)
+        XCTAssertEqual(fresh.curve.points.map(\.tempC), [50, 60, 70, 78])
+        XCTAssertEqual(fresh.curve.source, .highest)
+    }
+
     func testPowerFloorAndHoldMalformedValuesNormalizeIntoRange() throws {
-        let json = #"{"powerFloor":{"startW":"x","fullW":5,"holdSeconds":-4,"tauS":1000,"maxPercent":250},"hold":{"floorPercent":-5}}"#
+        let json = #"{"powerFloor":{"points":"x","tauS":1000,"targetC":200,"trimMinPercent":20,"trimMaxPercent":-5,"dangerC":-3},"hold":{"floorPercent":-5}}"#
         let p = try JSONDecoder().decode(Policy.self, from: Data(json.utf8)).normalized()
-        XCTAssertEqual(p.powerFloor.startW, 8)                       // malformed -> default
-        XCTAssertGreaterThanOrEqual(p.powerFloor.fullW, p.powerFloor.startW + 1)
-        XCTAssertEqual(p.powerFloor.holdSeconds, 0)
-        XCTAssertEqual(p.powerFloor.tauS, 30)
-        XCTAssertEqual(p.powerFloor.maxPercent, 100)
+        XCTAssertEqual(p.powerFloor.points, PowerFloorSettings.defaultPoints)  // malformed -> default
+        XCTAssertEqual(p.powerFloor.tauS, 120)
+        XCTAssertEqual(p.powerFloor.targetC, 95)
+        XCTAssertEqual(p.powerFloor.trimMinPercent, 0)
+        XCTAssertEqual(p.powerFloor.trimMaxPercent, 0)
+        XCTAssertEqual(p.powerFloor.dangerC, 0)
         XCTAssertEqual(p.hold.floorPercent, 0)
 
-        let inverted = PowerFloorSettings(startW: 20, fullW: 10).normalized()
-        XCTAssertEqual(inverted.startW, 20)
-        XCTAssertEqual(inverted.fullW, 21)
-        let nan = PowerFloorSettings(startW: .nan, fullW: .nan, tauS: .nan, holdSeconds: .nan, maxPercent: .nan).normalized()
+        let unsorted = PowerFloorSettings(points: [PowerPoint(watts: 20, percent: 100), PowerPoint(watts: -4, percent: 300)]).normalized()
+        XCTAssertEqual(unsorted.points, [PowerPoint(watts: 0, percent: 100), PowerPoint(watts: 20, percent: 100)])
+        let nan = PowerFloorSettings(tauS: .nan, points: [PowerPoint(watts: .nan, percent: 1)], targetC: .nan,
+                                     proportionalGain: .nan, integralGain: .nan).normalized()
         XCTAssertEqual(nan, PowerFloorSettings())
         XCTAssertEqual(HoldSettings(floorPercent: .nan).normalized().floorPercent, 0)
         XCTAssertEqual(HoldSettings(floorPercent: 99).normalized().floorPercent, 60)
-        XCTAssertEqual(Policy(powerFloor: PowerFloorSettings(startW: 0, fullW: 500)).normalized().powerFloor.startW, 1)
-        XCTAssertEqual(Policy(powerFloor: PowerFloorSettings(startW: 0, fullW: 500)).normalized().powerFloor.fullW, 80)
     }
 
     func testCurrentUserPolicyShapeKeepsEveryExistingValue() throws {

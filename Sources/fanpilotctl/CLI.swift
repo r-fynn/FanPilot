@@ -28,7 +28,7 @@ enum CLI {
       power [--interval S] [--count N] [--json]
                                          SoC power (CPU/GPU/ANE/DRAM) and system watts
       smc-read KEY...                  raw SMC key (debugging)
-      replay <samples.csv> [--policy policy.json] [--battery] [--honour-idle-stop] [--steps]
+      replay <samples.csv> [--policy policy.json] [--battery] [--ignore-idle-stop] [--steps]
                                          run the fan controller over a bench trace (no hardware touched)
 
     Talking to the helper:

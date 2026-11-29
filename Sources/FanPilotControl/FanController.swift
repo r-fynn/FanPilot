@@ -40,8 +40,12 @@ public enum DemandDriver: Equatable, Sendable {
     /// The mode's own input is gone (its sensor, or every temperature): the fan goes back to the
     /// system whatever battery or feedforward would ask.
     case lost
-    /// The power floor won; `watts` is the smoothed SoC power.
-    case powerFloor(watts: Double)
+    /// Smart Cooling's thermal term won (power baseline plus temperature trim); `watts` is the
+    /// smoothed SoC power, `tempC` the chip temperature the trim steers (nil before the first one).
+    case thermal(watts: Double, tempC: Double?)
+    /// The chip is at or above `PowerFloorSettings.dangerC` and still rising: full speed at once
+    /// (up to `Policy.maxAutoPercent`).
+    case danger(tempC: Double)
     /// Nothing asks for the fan; held at the floor on the adapter.
     case hold
     /// macOS has the fan stopped (mode 3); waiting for it to spin.
@@ -69,7 +73,8 @@ public struct ControllerOutput: Equatable, Sendable {
     public var batteryPercent: Double?
     /// Percent the power feedforward currently demands, if any.
     public var feedforwardPercent: Double?
-    /// Percent the power floor currently demands, if any.
+    /// Percent the thermal term (power baseline plus temperature trim, `PowerFloorSettings`)
+    /// currently demands, if any. The name predates the thermal term; CSV logs keep the column.
     public var powerFloorPercent: Double?
     /// What decides each Boost, Curve or Target fan's speed, by fan index. Other modes have no entry.
     public var drivers: [Int: DemandDriver]
@@ -119,17 +124,21 @@ public struct ControllerOutput: Equatable, Sendable {
 ///   and release as the curve, 0% included.
 ///
 /// Boost, Curve and Target fans additionally follow the maximum of the mode's demand, the battery
-/// demand (`BatteryDemand`), the power feedforward demand (`FeedforwardEngine`) and the power floor
-/// (`PowerFloorEngine`). With all of them nil the fan is held at `Policy.hold.floorPercent` on the
+/// demand (`BatteryDemand`, with its trend lookahead), the power feedforward demand
+/// (`FeedforwardEngine`) and the thermal term (`ThermalEngine`: SoC power baseline plus a bounded PI
+/// trim on the chip's `highest` towards `PowerFloorSettings.targetC`; its danger rule snaps to full
+/// speed when the chip is at `dangerC` and rising). With all of them nil the fan is held at `Policy.hold.floorPercent` on the
 /// power adapter, or on battery eased to its minimum and released as usual. A fan macOS has stopped
 /// at idle (`FanInput.idleStopped`) is left alone until macOS spins it, unless we already follow it. A released fan is taken over only
 /// once that demand has lasted `BoostSettings.engageDelaySeconds`.
 ///
 /// Wanting nothing is not the same as seeing nothing: when the mode's own input is gone (the curve's
 /// sensor went stale, Target has no hot-set temperature, every rule of a Boost fan lost its sensor),
-/// battery and feedforward demand are ignored and the fan takes the no-demand path back to the
-/// system. Otherwise a warm battery alone would hold the fans at a fixed speed forever while the
-/// sensor the user chose is unreadable.
+/// feedforward and the thermal term are ignored and, unless the battery asks, the fan takes the
+/// no-demand path back to the system (no hold). The battery demand still counts: it has its own
+/// valid sensor, and a warm pack is cooled whatever the chip sensor does. Chip safety in that state
+/// stays with the emergency bypass (hot set, not the mode's sensor) and the helper's failsafe, and
+/// the fan goes back to the system as soon as the battery stops asking.
 ///
 /// Emergency: when the hot set reaches the failsafe temperature minus `emergencyMarginC`, every
 /// Boost, Curve and Target fan is driven to full speed without a ramp (and without the engage delay)
@@ -189,7 +198,10 @@ public struct FanController: Sendable {
     private var curve = CurveEngine()
     private var target = TargetEngine()
     private var feedforward = FeedforwardEngine()
-    private var powerFloor = PowerFloorEngine()
+    private var thermal = ThermalEngine()
+    private var batteryTrend = BatteryTrend()
+    /// Which way the thermal trim's integral may move, from the previous tick's combination.
+    private var thermalGate = IntegralGate.open
     private var fanStates: [Int: FanState] = [:]
     private var blindSince: TimeInterval?
     private var emergencyActive = false
@@ -205,7 +217,9 @@ public struct FanController: Sendable {
         curve.reset()
         target.reset()
         feedforward.reset()
-        powerFloor.reset()
+        thermal.reset()
+        batteryTrend.reset()
+        thermalGate = .open
         fanStates.removeAll()
         blindSince = nil
         emergencyActive = false
@@ -229,6 +243,7 @@ public struct FanController: Sendable {
         // Manual and Max are explicit user choices: they take the fan at once.
         var explicitParameters = parameters
         explicitParameters.engageDelaySeconds = 0
+        explicitParameters.goalDeadbandPercent = 0      // a slider value is meant exactly
         let inputs = Dictionary(fanInputs.map { ($0.index, $0) }, uniquingKeysWith: { _, last in last })
         let order = inputs.keys.sorted()
         fanStates = fanStates.filter { inputs[$0.key] != nil }
@@ -302,16 +317,22 @@ public struct FanController: Sendable {
         let anyDemandDriven = !(boostFans.isEmpty && curveFans.isEmpty && targetFans.isEmpty)
         var batteryPercent: Double?
         var feedforwardPercent: Double?
-        var powerFloorPercent: Double?
+        var thermalOutput = ThermalOutput()
         if anyDemandDriven && !sensorsLost {
-            batteryPercent = BatteryDemand.percent(batteryC: temps.battery, settings: policy.battery)
+            let slope = batteryTrend.update(batteryC: temps.battery, sampledAt: temps.sampledAt, settings: policy.battery)
+            batteryPercent = BatteryDemand.percent(batteryC: temps.battery, slopeCPerS: slope, settings: policy.battery)
             feedforwardPercent = feedforward.evaluate(powerW: powerW, settings: policy.feedforward, now: now)
-            powerFloorPercent = powerFloor.evaluate(powerW: powerW, settings: policy.powerFloor, now: now,
-                                                     hotC: temps.highest ?? temps.emergencyTemperature)
+            thermalOutput = thermal.evaluate(powerW: powerW, highestC: temps.highest, sampledAt: temps.sampledAt,
+                                             settings: policy.powerFloor, now: now, gate: thermalGate)
         } else {
             feedforward.reset()
-            powerFloor.reset()
+            thermal.reset()
+            batteryTrend.reset()
         }
+        let powerFloorPercent = thermalOutput.percent
+        // Anti-windup for the next tick: the trim may move only where the thermal term decided a fan
+        // and the result is not saturated in that direction.
+        var nextGate = IntegralGate.frozen
 
         let manualTargets = Self.manualTargets(policy: policy, inputs: inputs,
                                                manualFans: order.filter { modes[$0] == .manual })
@@ -394,8 +415,18 @@ public struct FanController: Sendable {
                         demand = 100
                         driver = .emergency(tempC: temps.emergencyTemperature ?? configuration.emergencyThresholdC)
                     } else if lost {
-                        demand = nil
-                        driver = .lost
+                        // The mode's own input is gone: only the battery, with its own sensor, may
+                        // still ask (see the type comment); otherwise back to the system.
+                        if let b = batteryPercent, let c = temps.battery {
+                            demand = min(b, autoCap)
+                            driver = b > autoCap ? .ceiling(percent: autoCap) : .battery(tempC: c)
+                        } else {
+                            demand = nil
+                            driver = .lost
+                        }
+                    } else if thermalOutput.danger {
+                        demand = autoCap
+                        driver = .danger(tempC: thermal.smoothedC ?? temps.highest ?? 0)
                     } else {
                         // The highest term wins; on a tie the mode's own term, then battery.
                         var best = term
@@ -405,8 +436,14 @@ public struct FanController: Sendable {
                         if let f = feedforwardPercent, f > (best?.percent ?? -1) {
                             best = (f, .feedforward(watts: powerW ?? 0))
                         }
+                        let others = best?.percent
                         if let p = powerFloorPercent, p > (best?.percent ?? -1) {
-                            best = (p, .powerFloor(watts: powerFloor.averageW ?? 0))
+                            best = (p, .thermal(watts: thermalOutput.averageW ?? 0, tempC: thermalOutput.tempC))
+                        }
+                        if let candidate = thermalOutput.candidate, candidate >= (others ?? 0) {
+                            // The thermal term decides (a 0 % candidate decides "nothing").
+                            if candidate < min(autoCap, 100) { nextGate.up = true }
+                            if candidate > 0 { nextGate.down = true }
                         }
                         if let best {
                             // Ceiling for automatic speed.
@@ -429,7 +466,7 @@ public struct FanController: Sendable {
                     command = state.follower.update(
                         demandPercent: demand, limits: fan.limits,
                         startRPM: Self.takeoverStartRPM(state: state, fan: fan),
-                        parameters: parameters, now: now, snapUp: emergency,
+                        parameters: parameters, now: now, snapUp: emergency || (thermalOutput.danger && !lost),
                         skipEngageDelay: powerFloorPercent != nil && !lost)
                     goal = state.follower.goalRPM
                 }
@@ -442,6 +479,7 @@ public struct FanController: Sendable {
                                            isRamping: state.follower.isRamping))
         }
 
+        thermalGate = nextGate
         return ControllerOutput(directives: directives, emergency: emergency, sensorsLost: sensorsLost,
                                 activeBoostRuleIDs: boostEvaluation.activeRuleIDs,
                                 curvePercent: curveFans.isEmpty ? nil : curveOutput.percent,

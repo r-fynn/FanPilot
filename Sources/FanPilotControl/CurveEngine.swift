@@ -21,7 +21,8 @@ public struct CurveOutput: Equatable, Sendable {
     }
 }
 
-/// Temperature curve (docs/SPEC.md 5.4): linear interpolation between points, flat outside them.
+/// Temperature curve (docs/SPEC.md 5.4): linear interpolation between points, 0 below the first
+/// and flat above the last.
 ///
 /// The input temperature is smoothed with an exponential moving average, one step per new sensor
 /// sample. The output rises immediately but falls only once the smoothed temperature is
@@ -87,15 +88,17 @@ public struct CurveEngine: Equatable, Sendable {
 
     // MARK: Pure curve math
 
-    /// Interpolated percent at `tempC`. `points` need not be sorted. Flat below the first and
-    /// above the last point; at a duplicated temperature the higher point wins.
+    /// Interpolated percent at `tempC`. `points` need not be sorted. 0 below the first point (the
+    /// curve asks for nothing there, whatever the first point's percent), flat above the last; at a
+    /// duplicated temperature the higher point wins.
     public static func percent(at tempC: Double, points: [CurvePoint]) -> Double {
         percent(at: tempC, sortedPoints: CurveSettings(points: points).sortedPoints)
     }
 
     static func percent(at tempC: Double, sortedPoints points: [CurvePoint]) -> Double {
         guard let first = points.first, let last = points.last else { return 0 }
-        if tempC <= first.tempC { return first.percent }
+        if tempC < first.tempC { return 0 }
+        if tempC == first.tempC { return first.percent }
         if tempC >= last.tempC { return last.percent }
         for i in 1..<points.count where tempC <= points[i].tempC {
             let a = points[i - 1], b = points[i]
@@ -107,7 +110,7 @@ public struct CurveEngine: Equatable, Sendable {
     }
 
     /// Lowest temperature at which the curve reaches `percent` (the knee where a level begins).
-    /// Below the first point the curve is flat, so a level at or under the first point's percent
+    /// Below the first point the curve is 0, so any level at or under the first point's percent
     /// begins at that point.
     static func lowestTemperature(reaching percent: Double, sortedPoints points: [CurvePoint]) -> Double {
         guard let first = points.first else { return 0 }

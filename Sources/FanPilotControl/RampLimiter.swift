@@ -59,9 +59,12 @@ public struct RampLimiter: Equatable, Sendable {
     ///   - downSeconds: ramp duration when it is below.
     ///   - snapUp: when true a goal above the current value is reached at once (emergency
     ///     bypass). Falling is never bypassed: dropping a fan abruptly cools nothing.
+    ///   - downFullScale: when set, `downSeconds` is the time for a fall of this many RPM and a
+    ///     fall takes `downSeconds * distance / downFullScale` (a constant glide rate) instead of a
+    ///     fixed `downSeconds`.
     @discardableResult
     public mutating func update(goal newGoal: Double, upSeconds: Double, downSeconds: Double,
-                                now: TimeInterval, snapUp: Bool = false) -> Double {
+                                now: TimeInterval, snapUp: Bool = false, downFullScale: Double? = nil) -> Double {
         guard newGoal.isFinite else { return current ?? 0 }
         guard current != nil else {
             reset(to: newGoal, now: now)
@@ -78,7 +81,11 @@ public struct RampLimiter: Equatable, Sendable {
                 finish(at: newGoal, now: now)
             } else {
                 // Restart from wherever we are now (never from the old start).
-                let seconds = newGoal > value ? upSeconds : downSeconds
+                var seconds = newGoal > value ? upSeconds : downSeconds
+                if newGoal < value, let scale = downFullScale, scale > 0, scale.isFinite {
+                    // Rounded up to whole steps so the glide never runs faster than the set rate.
+                    seconds = (downSeconds * Swift.min((value - newGoal) / scale, 1)).rounded(.up)
+                }
                 start = value
                 startTime = now
                 stepsDone = 0

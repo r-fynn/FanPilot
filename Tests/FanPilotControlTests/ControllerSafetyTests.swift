@@ -26,23 +26,29 @@ final class ControllerSafetyTests: XCTestCase {
 
     // MARK: 1. Lost mode input
 
-    func testCurveWhoseSensorVanishedIsReleasedEvenWithAWarmBattery() {
+    /// The mode's sensor is gone but the battery's is not: a warm battery keeps its demand (it has
+    /// its own valid reading), and the fans go back to the system once it stops asking.
+    func testCurveWhoseSensorVanishedKeepsTheBatteryDemandThenReleases() {
         var h = Harness(policy: curvePolicy(source: .sensor(tp04)), fans: TestFans.inputs(actual: 2000))
         for t in 0...30 { h.step(to: Double(t), temps: temps(at: Double(t), bound: 60)) }
         XCTAssertNotEqual(h.step(to: 31, temps: temps(at: 31, bound: 60)).directive(forFan: 0)?.command, .auto)
 
         // Tp04 disappears; everything else (battery 38 C included) keeps reporting.
-        var released: TimeInterval?
         var last: ControllerOutput?
-        for t in 32...400 {
-            let out = h.step(to: Double(t), temps: temps(at: Double(t), bound: nil))
+        for t in 32...200 { last = h.step(to: Double(t), temps: temps(at: Double(t), bound: nil)) }
+        XCTAssertEqual(last?.driver(forFan: 0), .battery(tempC: 38))
+        XCTAssertEqual(last?.directives.map(\.command), [.rpm(TestFans.leftLimits.max), .rpm(TestFans.rightLimits.max)],
+                       "38 C is past the default 33 C full point")
+        // The battery cools below its start: nothing asks, the input is lost, back to the system.
+        var released: TimeInterval?
+        for t in 201...500 {
+            let out = h.step(to: Double(t), temps: temps(at: Double(t), bound: nil, batteryC: 25))
             last = out
             if released == nil, out.directives.allSatisfy({ $0.command == .auto }) { released = Double(t) }
         }
-        XCTAssertNotNil(released, "the battery demand alone must not hold the fans forever")
+        XCTAssertNotNil(released)
         XCTAssertEqual(last?.directives.map(\.command), [.auto, .auto], "and they stay with the system")
         XCTAssertEqual(last?.driver(forFan: 0), .lost)
-        XCTAssertNotNil(last?.batteryPercent, "the battery does ask (~26 %), it is just not allowed to decide")
     }
 
     func testTargetWithoutAHotSetTemperatureIsReleased() {
@@ -52,7 +58,8 @@ final class ControllerSafetyTests: XCTestCase {
         for t in 0...40 { h.step(to: Double(t), temps: temps(at: Double(t), bound: 60, hot: 85)) }
         XCTAssertNotEqual(h.step(to: 41, temps: temps(at: 41, bound: 60, hot: 85)).directive(forFan: 0)?.command, .auto)
         var last: ControllerOutput?
-        for t in 42...300 { last = h.step(to: Double(t), temps: temps(at: Double(t), bound: 60, hot: nil)) }
+        // A cool battery: nothing else asks once the hot set is gone.
+        for t in 42...300 { last = h.step(to: Double(t), temps: temps(at: Double(t), bound: 60, batteryC: 25, hot: nil)) }
         XCTAssertEqual(last?.directives.map(\.command), [.auto, .auto])
         XCTAssertEqual(last?.driver(forFan: 0), .lost)
     }
@@ -62,7 +69,7 @@ final class ControllerSafetyTests: XCTestCase {
                         fans: TestFans.inputs(actual: 2000))
         for t in 0...20 { h.step(to: Double(t), temps: temps(at: Double(t), bound: 60)) }
         var last: ControllerOutput?
-        for t in 21...300 { last = h.step(to: Double(t), temps: temps(at: Double(t), bound: nil)) }
+        for t in 21...300 { last = h.step(to: Double(t), temps: temps(at: Double(t), bound: nil, batteryC: 25)) }
         XCTAssertEqual(last?.directives.map(\.command), [.auto, .auto])
         XCTAssertEqual(last?.driver(forFan: 0), .lost)
     }
@@ -223,6 +230,8 @@ final class ControllerSafetyTests: XCTestCase {
     func testDriversNameTheWinningTerm() {
         var p = curvePolicy(source: .highestCPU)
         p.maxAutoPercent = 50
+        // The battery rule this test was written against (35 -> 42 C up to 60 %), no lookahead.
+        p.battery = BatterySettings(startC: 35, fullC: 42, maxPercent: 60, lookaheadSeconds: 0)
         var h = Harness(policy: p, fans: TestFans.inputs(actual: 2000))
         h.batteryC = 41                                                        // ~51 % of 60 -> about 51
         let curveWins = h.step(to: 0, temp: 72)                                // curve 80 %, capped

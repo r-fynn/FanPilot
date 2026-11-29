@@ -80,24 +80,15 @@ struct SmartCoolingView: View {
     private func powerFloorGroup(_ pf: PowerFloorSettings) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Toggle("Cool by power", isOn: Binding(get: { pf.enabled }, set: { v in model.updatePowerFloor { $0.enabled = v } }))
-                .help("Sets a fan speed from the chip\u{2019}s power, which the temperature sensors only show later. Never lowers what the curve or Target asks for.")
+                .help("Sets a fan speed from the chip\u{2019}s sustained power, corrected towards a chip temperature. Never lowers what the curve or Target asks for.")
             if pf.enabled {
-                row("Start at") {
-                    Stepper(value: Binding(get: { pf.startW }, set: { v in model.updatePowerFloor { $0.startW = v; $0.fullW = max($0.fullW, v + 1) } }),
-                            in: 1...60, step: 1) {
-                        Text("\(Int(pf.startW)) W").monospacedDigit()
+                row("Keep the chip near") {
+                    Stepper(value: Binding(get: { pf.targetC }, set: { v in model.updatePowerFloor { $0.targetC = v } }),
+                            in: PowerFloorSettings.targetRange, step: 1) {
+                        Text(Fmt.temperature(pf.targetC, unit: model.temperatureUnit)).monospacedDigit()
                     }
                 }
-                .help("At this SoC power the fans get 0 % from this rule.")
-                row("Full speed at") {
-                    Stepper(value: Binding(get: { pf.fullW }, set: { v in model.updatePowerFloor { $0.fullW = v } }),
-                            in: (pf.startW + 1)...80, step: 1) {
-                        Text("\(Int(pf.fullW)) W").monospacedDigit()
-                    }
-                }
-                .help("At and above this SoC power this rule asks for its maximum.")
-                SecondsSlider(title: "Keep for", value: pf.holdSeconds, range: 0...1800,
-                              help: "How long the speed stays after the load ends, while the chip is still hot.") { v in model.updatePowerFloor { $0.holdSeconds = v } }
+                .help("The speed from power is trimmed up when the chip runs hotter than this and down when it runs cooler.")
             }
         }
     }

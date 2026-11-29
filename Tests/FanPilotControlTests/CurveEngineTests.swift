@@ -27,10 +27,14 @@ final class CurveEngineTests: XCTestCase {
         XCTAssertEqual(CurveEngine.percent(at: 120, points: points), 100)
     }
 
-    func testPointsMayBeUnsortedAndSinglePointIsConstant() {
+    /// Below the first point the curve asks for nothing, whatever that point's percent: a cool chip
+    /// must not keep the fans at 30 % (the owner's old 45 C / 30 % first point).
+    func testPointsMayBeUnsortedAndSinglePointIsAStepUp() {
         XCTAssertEqual(CurveEngine.percent(at: 70, points: points.reversed()), 70, accuracy: 1e-9)
         let single = [CurvePoint(tempC: 60, percent: 33)]
-        XCTAssertEqual(CurveEngine.percent(at: 10, points: single), 33)
+        XCTAssertEqual(CurveEngine.percent(at: 10, points: single), 0)
+        XCTAssertEqual(CurveEngine.percent(at: 59.9, points: single), 0)
+        XCTAssertEqual(CurveEngine.percent(at: 60, points: single), 33)
         XCTAssertEqual(CurveEngine.percent(at: 99, points: single), 33)
         XCTAssertEqual(CurveEngine.percent(at: 99, points: []), 0)
     }
@@ -172,6 +176,25 @@ final class CurveEngineTests: XCTestCase {
     func testEmptyPointsFallBackToTheDefaultCurve() {
         var engine = CurveEngine()
         let out = engine.evaluate(settings: CurveSettings(points: []), temps: temp(70, at: 0))
-        XCTAssertEqual(out.percent!, 65, accuracy: 1e-9)              // default curve: 70 C -> 65%
+        XCTAssertEqual(out.percent!, 70, accuracy: 1e-9)              // default backstop: 70 C -> 70%
+    }
+
+    func testDefaultBackstopIsZeroBelowFiftyAndFullAtSeventyEight() {
+        XCTAssertEqual(CurveEngine.percent(at: 49, points: CurveSettings.defaultPoints), 0)
+        XCTAssertEqual(CurveEngine.percent(at: 55, points: CurveSettings.defaultPoints), 20, accuracy: 1e-9)
+        XCTAssertEqual(CurveEngine.percent(at: 78, points: CurveSettings.defaultPoints), 100)
+    }
+
+    /// The fall hysteresis still works when the first point is above 0 %: the level drops to 0 only
+    /// once the temperature is the hysteresis below that point.
+    func testFallingBelowANonZeroFirstPointUsesTheHysteresis() {
+        var engine = CurveEngine()
+        let s = CurveSettings(source: .highest, points: [CurvePoint(tempC: 45, percent: 30), CurvePoint(tempC: 65, percent: 100)],
+                              emaAlpha: 1, fallHysteresisC: 1.5)
+        XCTAssertEqual(engine.evaluate(settings: s, temps: temp(46, at: 0)).percent!, 33.5, accuracy: 1e-9)
+        XCTAssertEqual(engine.evaluate(settings: s, temps: temp(45, at: 1)).percent!, 33.5, accuracy: 1e-9, "inside the band")
+        XCTAssertEqual(engine.evaluate(settings: s, temps: temp(44.6, at: 1.5)).percent!, 33.5, accuracy: 1e-9,
+                       "below the first point, still inside the band")
+        XCTAssertEqual(engine.evaluate(settings: s, temps: temp(43, at: 2)).percent!, 0, "past the band: nothing")
     }
 }

@@ -10,6 +10,8 @@ import FanPilotKit
 ///    continuously for `engageDelaySeconds` (at once with `snapUp`), starting the ramp at the speed
 ///    the fan currently has.
 /// 2. `following`: the goal is `min + pct * (max - min)`. With no demand the goal is the minimum.
+///    A demand within `goalDeadbandPercent` of the one being followed keeps the old goal. Rises take
+///    `rampUpSeconds`; falls glide at a constant rate, `rampDownSeconds` for the whole range.
 /// 3. Once the ramp has reached the minimum AND `releaseDelaySeconds` have passed since the
 ///    demand disappeared (and since the ramp finished), the fan is released: `.auto`.
 ///
@@ -18,22 +20,27 @@ import FanPilotKit
 public struct DemandFollower: Equatable, Sendable {
     public struct Parameters: Equatable, Sendable {
         public var rampUpSeconds: Double
+        /// Time a fall across the whole `[min, max]` range takes; shorter falls take proportionally less.
         public var rampDownSeconds: Double
         public var releaseDelaySeconds: Double
         /// How long a demand must last before a released fan is taken over (0: at once).
         public var engageDelaySeconds: Double
+        /// A demand closer than this (percent of the range) to the followed one is ignored.
+        public var goalDeadbandPercent: Double
 
         public init(rampUpSeconds: Double = 6, rampDownSeconds: Double = 20, releaseDelaySeconds: Double = 10,
-                    engageDelaySeconds: Double = 0) {
+                    engageDelaySeconds: Double = 0, goalDeadbandPercent: Double = 0) {
             self.rampUpSeconds = rampUpSeconds
             self.rampDownSeconds = rampDownSeconds
             self.releaseDelaySeconds = releaseDelaySeconds
             self.engageDelaySeconds = engageDelaySeconds
+            self.goalDeadbandPercent = goalDeadbandPercent
         }
 
         public init(_ boost: BoostSettings) {
             self.init(rampUpSeconds: boost.rampUpSeconds, rampDownSeconds: boost.rampDownSeconds,
-                      releaseDelaySeconds: boost.releaseDelaySeconds, engageDelaySeconds: boost.engageDelaySeconds)
+                      releaseDelaySeconds: boost.releaseDelaySeconds, engageDelaySeconds: boost.engageDelaySeconds,
+                      goalDeadbandPercent: boost.goalDeadbandPercent)
         }
     }
 
@@ -50,6 +57,8 @@ public struct DemandFollower: Equatable, Sendable {
     /// While released: since when a demand has been present without a break.
     private var demandSince: TimeInterval?
     private var handingBack = false
+    /// The demand the current goal was set from (after the deadband).
+    private var followedPercent: Double?
 
     public init() {}
 
@@ -95,17 +104,26 @@ public struct DemandFollower: Equatable, Sendable {
         }
 
         let goal: Double
-        if let demandPercent {
-            goal = RPMMath.rpm(forPercent: demandPercent, limits: limits)
+        if var percent = demandPercent {
+            // Routine jitter keeps the old goal; the ends of the range and a snap always pass.
+            let band = parameters.goalDeadbandPercent.isFinite ? Swift.max(parameters.goalDeadbandPercent, 0) : 0
+            if let followed = followedPercent, !snapUp, abs(percent - followed) < band,
+               percent > 0, percent < 100 {
+                percent = followed
+            }
+            followedPercent = percent
+            goal = RPMMath.rpm(forPercent: percent, limits: limits)
             noDemandSince = nil
         } else {
+            followedPercent = nil
             goal = limits.min
             if noDemandSince == nil { noDemandSince = now }
         }
         goalRPM = goal
 
         let current = limiter.update(goal: goal, upSeconds: parameters.rampUpSeconds,
-                                     downSeconds: parameters.rampDownSeconds, now: now, snapUp: snapUp)
+                                     downSeconds: parameters.rampDownSeconds, now: now, snapUp: snapUp,
+                                     downFullScale: limits.span)
 
         if demandPercent == nil, !limiter.isRamping, current <= limits.min {
             let idleSince = Swift.max(noDemandSince ?? now, limiter.settledAt ?? now)

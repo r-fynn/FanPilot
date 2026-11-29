@@ -165,14 +165,15 @@ final class FanControllerTests: XCTestCase {
         XCTAssertEqual(sends, [21, 26, 31, 36], "refreshed every 5 s only")
 
         // Cools to 50 C at t = 41 (rules fired at t = 10: the 15 s hold is long over).
-        // Ramp down takes 20 s (to t = 61), then 10 s idle (release at t = 71).
+        // The fall glides at 20 s per full range: 2599 of 3999 RPM takes 13 s (to t = 54), then 10 s
+        // idle (release at t = 64).
         var timeline: [Int: FanCommand] = [:]
         for t in 41...75 { timeline[t] = h.step(to: Double(t), temp: 50).directive(forFan: 0)!.command }
         XCTAssertEqual(timeline[41], .rpm(3949))
-        XCTAssertEqual(timeline[60], .rpm(RPMMath.validated(3949 - (3949 - 1350) * 19.0 / 20, limits: TestFans.leftLimits)))
-        XCTAssertEqual(timeline[61], .rpm(1350))
-        XCTAssertEqual(timeline[70], .rpm(1350))
-        XCTAssertEqual(timeline[71], .auto)
+        XCTAssertEqual(timeline[53], .rpm(RPMMath.validated(3949 - (3949 - 1350) * 12.0 / 13, limits: TestFans.leftLimits)))
+        XCTAssertEqual(timeline[54], .rpm(1350))
+        XCTAssertEqual(timeline[63], .rpm(1350))
+        XCTAssertEqual(timeline[64], .auto)
         XCTAssertEqual(timeline[75], .auto)
     }
 
@@ -198,8 +199,9 @@ final class FanControllerTests: XCTestCase {
         var hot = Harness(policy: policy(mode: .boost, boost: makeBoost([makeRule(60, 35)])),
                           fans: TestFans.inputs(actual: 4500))
         XCTAssertEqual(hot.step(to: 0, temp: 70).directive(forFan: 0)?.command, .rpm(4500))
-        let later = hot.step(to: 10, temp: 70).directive(forFan: 0)!
-        XCTAssertEqual(later.command, .rpm(RPMMath.validated(4500 - (4500 - 2750) * 10.0 / 20, limits: TestFans.leftLimits)))
+        // 1750 of 3999 RPM at 20 s per full range: 9 one-second steps.
+        let later = hot.step(to: 4, temp: 70).directive(forFan: 0)!
+        XCTAssertEqual(later.command, .rpm(RPMMath.validated(4500 - (4500 - 2750) * 4.0 / 9, limits: TestFans.leftLimits)))
     }
 
     func testPerFanRulesAndLimitsAreHonoured() {
@@ -296,6 +298,7 @@ final class FanControllerTests: XCTestCase {
         XCTAssertEqual(settled.directives.map(\.command), [.rpm(3350), .rpm(3564)])
         // Cools below the curve: falls only after the 3 C hysteresis, then releases to auto.
         XCTAssertEqual(h.step(to: 4, temp: 64).directive(forFan: 0)?.goalRPM, 3350)
+        // 2000 of 3999 RPM at 2 s per full range: 1.0002 s, rounded up to two steps.
         _ = h.step(to: 5, temp: 40)
         _ = h.step(to: 6, temp: 40)
         let low = h.step(to: 7, temp: 40)

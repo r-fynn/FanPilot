@@ -139,7 +139,8 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
     public var minHoldSeconds: Double
     /// Ramp duration when the goal speed rises.
     public var rampUpSeconds: Double
-    /// Ramp duration when the goal speed falls.
+    /// Time a fall across the whole fan range takes; a smaller fall takes proportionally less (a
+    /// steady glide in RPM per second, not a fixed duration).
     public var rampDownSeconds: Double
     /// After the ramp reaches the minimum and no rule is active for this long, fans return to auto.
     public var releaseDelaySeconds: Double
@@ -151,11 +152,15 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
     /// fan for a few seconds and handing it back costs the ~3 s minimum-speed dip macOS makes on
     /// every release. Fans already held are not affected, and an emergency bypasses it.
     public var engageDelaySeconds: Double
+    /// Boost, Curve and Target: a new demand closer than this (percent of the fan range) to the one
+    /// being followed is ignored, so routine jitter does not start a stream of tiny ramps.
+    public var goalDeadbandPercent: Double
 
     /// Defaults favour cooling that is already running when the load arrives: a quick ramp up, no
-    /// wait before taking a fan over, a slow ramp down and a long hold before handing back.
+    /// wait before taking a fan over, and a glide down (45 s across the full range) without holds.
     public static let defaultRampUpSeconds: Double = 3
-    public static let defaultRampDownSeconds: Double = 60
+    public static let defaultRampDownSeconds: Double = 45
+    public static let defaultGoalDeadbandPercent: Double = 1.5
     public static let defaultReleaseDelaySeconds: Double = 90
     public static let defaultEngageDelaySeconds: Double = 0
     public static let engageDelayRange: ClosedRange<Double> = 0...120
@@ -166,7 +171,8 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
                 rampDownSeconds: Double = BoostSettings.defaultRampDownSeconds,
                 releaseDelaySeconds: Double = BoostSettings.defaultReleaseDelaySeconds,
                 usePercent: Bool = true,
-                engageDelaySeconds: Double = BoostSettings.defaultEngageDelaySeconds) {
+                engageDelaySeconds: Double = BoostSettings.defaultEngageDelaySeconds,
+                goalDeadbandPercent: Double = BoostSettings.defaultGoalDeadbandPercent) {
         self.rules = rules
         self.hysteresisC = hysteresisC
         self.minHoldSeconds = minHoldSeconds
@@ -175,6 +181,7 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
         self.releaseDelaySeconds = releaseDelaySeconds
         self.usePercent = usePercent
         self.engageDelaySeconds = engageDelaySeconds
+        self.goalDeadbandPercent = goalDeadbandPercent
     }
 
     /// Rules for the given power source, in order (order breaks ties between equal percents).
@@ -201,7 +208,7 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case rules, hysteresisC, minHoldSeconds, rampUpSeconds, rampDownSeconds, releaseDelaySeconds, usePercent
-        case engageDelaySeconds
+        case engageDelaySeconds, goalDeadbandPercent
     }
 
     public init(from decoder: Decoder) throws {
@@ -227,7 +234,8 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
                   rampDownSeconds: c.value(.rampDownSeconds, default: Self.defaultRampDownSeconds),
                   releaseDelaySeconds: c.value(.releaseDelaySeconds, default: Self.defaultReleaseDelaySeconds),
                   usePercent: c.value(.usePercent, default: true),
-                  engageDelaySeconds: c.value(.engageDelaySeconds, default: Self.defaultEngageDelaySeconds))
+                  engageDelaySeconds: c.value(.engageDelaySeconds, default: Self.defaultEngageDelaySeconds),
+                  goalDeadbandPercent: c.value(.goalDeadbandPercent, default: Self.defaultGoalDeadbandPercent))
     }
 
     public func normalized() -> BoostSettings {
@@ -241,63 +249,165 @@ public struct BoostSettings: Codable, Equatable, Hashable, Sendable {
                                              fallback: Self.defaultReleaseDelaySeconds)
         copy.engageDelaySeconds = sanitized(copy.engageDelaySeconds, in: Self.engageDelayRange,
                                             fallback: Self.defaultEngageDelaySeconds)
+        copy.goalDeadbandPercent = sanitized(copy.goalDeadbandPercent, in: 0...10,
+                                             fallback: Self.defaultGoalDeadbandPercent)
         return copy
     }
 }
 
-/// Fan demand from the level of SoC power. 0 % at `startW`, `maxPercent` at `fullW`, linear between.
+/// One point of the power baseline: SoC power (watts) -> percent of the fan range.
+public struct PowerPoint: Codable, Equatable, Hashable, Sendable {
+    public var watts: Double
+    public var percent: Double
+
+    public init(watts: Double, percent: Double) {
+        self.watts = watts
+        self.percent = percent
+    }
+
+    private enum CodingKeys: String, CodingKey { case watts, percent }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(watts: try c.decode(Double.self, forKey: .watts), percent: try c.decode(Double.self, forKey: .percent))
+    }
+}
+
+/// Smart Cooling's thermal term (JSON key `powerFloor`, kept for compatibility).
+///
+/// - Baseline: the fan speed the sustained SoC power needs, from `points` (linear between points,
+///   0 below the first, flat above the last) applied to an exponential average of the power
+///   (`tauS`). Measured on an M4 Pro (bench map, 2026-11-28): at full fans the hot set settles near
+///   41.5 + 1.58 x SoC W, at 50 % duty / ~17 W fans 40/70/100 % give 81/74/68.5 C; the defaults
+///   follow that map so the baseline alone lands near the target.
+/// - Trim: a bounded PI correction on the chip's `highest` temperature towards `targetC`, added to
+///   the baseline (`trimMinPercent...trimMaxPercent`). The input is smoothed (`emaAlpha`) and only
+///   lets the trim fall once the temperature has dropped `fallHysteresisC` below its recent peak.
+/// - Danger: with the smoothed `highest` at or above `dangerC` and still rising (least-squares slope
+///   over `dangerWindowSeconds` above `dangerMinSlopeCPerS`), full speed at once. `dangerC` 0
+///   disables it.
+///
+/// A policy stored before this shape (no `points`) used the old 0 -> 100 % power floor with a long
+/// hold; its tuning means nothing here, so only `enabled` is carried over.
 public struct PowerFloorSettings: Codable, Equatable, Hashable, Sendable {
     public var enabled: Bool
-    public var startW: Double
-    public var fullW: Double
+    /// Time constant of the SoC power average, seconds.
     public var tauS: Double
-    public var holdSeconds: Double
-    public var maxPercent: Double
-    /// The hold ends early once the hottest reading is below this (the chip has cooled: holding the
-    /// fans up any longer only wears them). 0 disables the early end.
-    public var holdReleaseBelowC: Double
+    public var points: [PowerPoint]
+    /// Chip temperature (`TemperatureInputs.highest`) the trim steers towards.
+    public var targetC: Double
+    /// Trim percent per degree above the target.
+    public var proportionalGain: Double
+    /// Trim percent per degree-second above the target.
+    public var integralGain: Double
+    /// Bounds of the trim (percent of the fan range added to the baseline).
+    public var trimMinPercent: Double
+    public var trimMaxPercent: Double
+    /// Moving-average factor on the trim's temperature input (0 < alpha <= 1), one step per sample.
+    public var emaAlpha: Double
+    /// The trim's temperature only falls once the reading is this far below its recent peak.
+    public var fallHysteresisC: Double
+    public var dangerC: Double
+    public var dangerWindowSeconds: Double
+    public var dangerMinSlopeCPerS: Double
 
-    public static let defaultStartW: Double = 8
-    public static let defaultFullW: Double = 14
-    public static let defaultHoldSeconds: Double = 300
-    public static let defaultHoldReleaseBelowC: Double = 55
+    public static let defaultTauS: Double = 20
+    public static let defaultPoints: [PowerPoint] = [
+        PowerPoint(watts: 6, percent: 0),
+        PowerPoint(watts: 10, percent: 40),
+        PowerPoint(watts: 17, percent: 70),
+        PowerPoint(watts: 21, percent: 100),
+    ]
+    public static let defaultTargetC: Double = 75
+    public static let defaultProportionalGain: Double = 4
+    public static let defaultIntegralGain: Double = 0.02
+    public static let defaultTrimMinPercent: Double = -20
+    public static let defaultTrimMaxPercent: Double = 40
+    public static let defaultEmaAlpha: Double = 0.3
+    public static let defaultFallHysteresisC: Double = 1.5
+    public static let defaultDangerC: Double = 78
+    public static let defaultDangerWindowSeconds: Double = 5
+    public static let defaultDangerMinSlopeCPerS: Double = 0.05
+    public static let targetRange: ClosedRange<Double> = 50...95
 
-    public init(enabled: Bool = true, startW: Double = 8, fullW: Double = 14, tauS: Double = 3,
-                holdSeconds: Double = 300, maxPercent: Double = 100,
-                holdReleaseBelowC: Double = PowerFloorSettings.defaultHoldReleaseBelowC) {
+    public init(enabled: Bool = true, tauS: Double = PowerFloorSettings.defaultTauS,
+                points: [PowerPoint] = PowerFloorSettings.defaultPoints,
+                targetC: Double = PowerFloorSettings.defaultTargetC,
+                proportionalGain: Double = PowerFloorSettings.defaultProportionalGain,
+                integralGain: Double = PowerFloorSettings.defaultIntegralGain,
+                trimMinPercent: Double = PowerFloorSettings.defaultTrimMinPercent,
+                trimMaxPercent: Double = PowerFloorSettings.defaultTrimMaxPercent,
+                emaAlpha: Double = PowerFloorSettings.defaultEmaAlpha,
+                fallHysteresisC: Double = PowerFloorSettings.defaultFallHysteresisC,
+                dangerC: Double = PowerFloorSettings.defaultDangerC,
+                dangerWindowSeconds: Double = PowerFloorSettings.defaultDangerWindowSeconds,
+                dangerMinSlopeCPerS: Double = PowerFloorSettings.defaultDangerMinSlopeCPerS) {
         self.enabled = enabled
-        self.startW = startW
-        self.fullW = fullW
         self.tauS = tauS
-        self.holdSeconds = holdSeconds
-        self.maxPercent = maxPercent
-        self.holdReleaseBelowC = holdReleaseBelowC
+        self.points = points
+        self.targetC = targetC
+        self.proportionalGain = proportionalGain
+        self.integralGain = integralGain
+        self.trimMinPercent = trimMinPercent
+        self.trimMaxPercent = trimMaxPercent
+        self.emaAlpha = emaAlpha
+        self.fallHysteresisC = fallHysteresisC
+        self.dangerC = dangerC
+        self.dangerWindowSeconds = dangerWindowSeconds
+        self.dangerMinSlopeCPerS = dangerMinSlopeCPerS
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, startW, fullW, tauS, holdSeconds, maxPercent, holdReleaseBelowC
+        case enabled, tauS, points, targetC, proportionalGain, integralGain, trimMinPercent, trimMaxPercent
+        case emaAlpha, fallHysteresisC, dangerC, dangerWindowSeconds, dangerMinSlopeCPerS
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(enabled: c.value(.enabled, default: true),
-                  startW: c.value(.startW, default: Self.defaultStartW),
-                  fullW: c.value(.fullW, default: Self.defaultFullW),
-                  tauS: c.value(.tauS, default: 3),
-                  holdSeconds: c.value(.holdSeconds, default: Self.defaultHoldSeconds),
-                  maxPercent: c.value(.maxPercent, default: 100),
-                  holdReleaseBelowC: c.value(.holdReleaseBelowC, default: Self.defaultHoldReleaseBelowC))
+        let enabled = c.value(.enabled, default: true)
+        guard c.contains(.points) else {
+            self.init(enabled: enabled)             // the old power floor: only the switch carries over
+            return
+        }
+        let d = PowerFloorSettings()
+        self.init(enabled: enabled,
+                  tauS: c.value(.tauS, default: d.tauS),
+                  points: c.value(.points, default: d.points),
+                  targetC: c.value(.targetC, default: d.targetC),
+                  proportionalGain: c.value(.proportionalGain, default: d.proportionalGain),
+                  integralGain: c.value(.integralGain, default: d.integralGain),
+                  trimMinPercent: c.value(.trimMinPercent, default: d.trimMinPercent),
+                  trimMaxPercent: c.value(.trimMaxPercent, default: d.trimMaxPercent),
+                  emaAlpha: c.value(.emaAlpha, default: d.emaAlpha),
+                  fallHysteresisC: c.value(.fallHysteresisC, default: d.fallHysteresisC),
+                  dangerC: c.value(.dangerC, default: d.dangerC),
+                  dangerWindowSeconds: c.value(.dangerWindowSeconds, default: d.dangerWindowSeconds),
+                  dangerMinSlopeCPerS: c.value(.dangerMinSlopeCPerS, default: d.dangerMinSlopeCPerS))
+    }
+
+    /// Points sorted by watts (stable for equal watts).
+    public var sortedPoints: [PowerPoint] {
+        points.enumerated().sorted { ($0.element.watts, $0.offset) < ($1.element.watts, $1.offset) }.map(\.element)
     }
 
     public func normalized() -> PowerFloorSettings {
         var copy = self
-        copy.startW = sanitized(copy.startW, in: 1...60, fallback: Self.defaultStartW)
-        copy.fullW = sanitized(copy.fullW, in: (copy.startW + 1)...80, fallback: Self.defaultFullW)
-        copy.tauS = sanitized(copy.tauS, in: 0.5...30, fallback: 3)
-        copy.holdSeconds = sanitized(copy.holdSeconds, in: 0...1800, fallback: Self.defaultHoldSeconds)
-        copy.maxPercent = sanitized(copy.maxPercent, in: 0...100, fallback: 100)
-        copy.holdReleaseBelowC = sanitized(copy.holdReleaseBelowC, in: 0...90,
-                                           fallback: Self.defaultHoldReleaseBelowC)
+        copy.tauS = sanitized(copy.tauS, in: 1...120, fallback: Self.defaultTauS)
+        copy.points = copy.points
+            .filter { $0.watts.isFinite && $0.percent.isFinite }
+            .map { PowerPoint(watts: min(max($0.watts, 0), 100), percent: min(max($0.percent, 0), 100)) }
+        if copy.points.isEmpty { copy.points = Self.defaultPoints }
+        copy.points = copy.sortedPoints
+        copy.targetC = sanitized(copy.targetC, in: Self.targetRange, fallback: Self.defaultTargetC)
+        copy.proportionalGain = sanitized(copy.proportionalGain, in: 0...20, fallback: Self.defaultProportionalGain)
+        copy.integralGain = sanitized(copy.integralGain, in: 0...1, fallback: Self.defaultIntegralGain)
+        copy.trimMinPercent = sanitized(copy.trimMinPercent, in: -100...0, fallback: Self.defaultTrimMinPercent)
+        copy.trimMaxPercent = sanitized(copy.trimMaxPercent, in: 0...100, fallback: Self.defaultTrimMaxPercent)
+        copy.emaAlpha = sanitized(copy.emaAlpha, in: 0.05...1, fallback: Self.defaultEmaAlpha)
+        copy.fallHysteresisC = sanitized(copy.fallHysteresisC, in: 0...10, fallback: Self.defaultFallHysteresisC)
+        copy.dangerC = sanitized(copy.dangerC, in: 0...105, fallback: Self.defaultDangerC)
+        copy.dangerWindowSeconds = sanitized(copy.dangerWindowSeconds, in: 2...30, fallback: Self.defaultDangerWindowSeconds)
+        copy.dangerMinSlopeCPerS = sanitized(copy.dangerMinSlopeCPerS, in: 0...2, fallback: Self.defaultDangerMinSlopeCPerS)
         return copy
     }
 }
@@ -358,22 +468,27 @@ public struct CurvePoint: Codable, Equatable, Hashable, Sendable {
 /// Curve mode configuration (SPEC 5.4).
 public struct CurveSettings: Codable, Equatable, Hashable, Sendable {
     public var source: SensorSelector
-    /// Points; interpreted sorted by temperature, linear between points, flat outside.
+    /// Points; interpreted sorted by temperature, linear between points, 0 % below the first point
+    /// and flat above the last: below the curve nothing is asked for.
     public var points: [CurvePoint]
     /// Exponential moving average factor applied to the input temperature (0 < alpha <= 1).
     public var emaAlpha: Double
     /// Output falls only once the temperature is this far below the temperature of the current level.
     public var fallHysteresisC: Double
 
+    /// A temperature backstop for Smart Cooling, whose thermal term (`PowerFloorSettings`) does the
+    /// everyday work: nothing below 50 C, full speed at 78 C on the chip's hottest sensor.
     public static let defaultPoints: [CurvePoint] = [
-        CurvePoint(tempC: 45, percent: 0),
-        CurvePoint(tempC: 58, percent: 35),
-        CurvePoint(tempC: 70, percent: 65),
-        CurvePoint(tempC: 82, percent: 100),
+        CurvePoint(tempC: 50, percent: 0),
+        CurvePoint(tempC: 60, percent: 40),
+        CurvePoint(tempC: 70, percent: 70),
+        CurvePoint(tempC: 78, percent: 100),
     ]
+    public static let defaultSource: SensorSelector = .highest
+    public static let defaultFallHysteresisC: Double = 1.5
 
-    public init(source: SensorSelector = .highestCPU, points: [CurvePoint] = CurveSettings.defaultPoints,
-                emaAlpha: Double = 0.3, fallHysteresisC: Double = 3) {
+    public init(source: SensorSelector = CurveSettings.defaultSource, points: [CurvePoint] = CurveSettings.defaultPoints,
+                emaAlpha: Double = 0.3, fallHysteresisC: Double = CurveSettings.defaultFallHysteresisC) {
         self.source = source
         self.points = points
         self.emaAlpha = emaAlpha
@@ -384,10 +499,10 @@ public struct CurveSettings: Codable, Equatable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(source: c.value(.source, default: .highestCPU),
+        self.init(source: c.value(.source, default: Self.defaultSource),
                   points: c.value(.points, default: CurveSettings.defaultPoints),
                   emaAlpha: c.value(.emaAlpha, default: 0.3),
-                  fallHysteresisC: c.value(.fallHysteresisC, default: 3))
+                  fallHysteresisC: c.value(.fallHysteresisC, default: Self.defaultFallHysteresisC))
     }
 
     /// Points sorted by temperature (stable for equal temperatures).
@@ -403,42 +518,64 @@ public struct CurveSettings: Codable, Equatable, Hashable, Sendable {
         if copy.points.isEmpty { copy.points = Self.defaultPoints }
         copy.points = CurveSettings(points: copy.points).sortedPoints
         copy.emaAlpha = sanitized(copy.emaAlpha, in: 0.05...1, fallback: 0.3)
-        copy.fallHysteresisC = sanitized(copy.fallHysteresisC, in: 0...20, fallback: 3)
+        copy.fallHysteresisC = sanitized(copy.fallHysteresisC, in: 0...20, fallback: Self.defaultFallHysteresisC)
         return copy
     }
 }
 
 /// Battery-aware cooling: asks for fan speed when the battery gets warm, whatever the CPU does.
-/// Linear from 0% at `startC` to `maxPercent` at `fullC`, flat above.
+/// Linear from 0% at `startC` to `maxPercent` at `fullC`, flat above, applied to the battery
+/// temperature plus its rise over the next `lookaheadSeconds` (only a rising trend counts), so a
+/// pack warming while it charges gets air before it is warm.
 public struct BatterySettings: Codable, Equatable, Hashable, Sendable {
     public var enabled: Bool
     public var startC: Double
     public var fullC: Double
     /// 0...100, fraction of the fan's `[min, max]` range demanded at `fullC` and above.
     public var maxPercent: Double
+    /// How far ahead the rising trend is projected; 0 uses the temperature alone.
+    public var lookaheadSeconds: Double
+    /// Time constant of the slow average the trend is measured against (the slope is the gap
+    /// between a fast and this slow average, so it reflects the last few minutes, not sensor steps).
+    public var trendTauS: Double
 
-    public init(enabled: Bool = true, startC: Double = 35, fullC: Double = 42, maxPercent: Double = 60) {
+    public static let defaultStartC: Double = 30
+    public static let defaultFullC: Double = 33
+    public static let defaultMaxPercent: Double = 100
+    public static let defaultLookaheadSeconds: Double = 120
+    public static let defaultTrendTauS: Double = 180
+
+    public init(enabled: Bool = true, startC: Double = BatterySettings.defaultStartC,
+                fullC: Double = BatterySettings.defaultFullC, maxPercent: Double = BatterySettings.defaultMaxPercent,
+                lookaheadSeconds: Double = BatterySettings.defaultLookaheadSeconds,
+                trendTauS: Double = BatterySettings.defaultTrendTauS) {
         self.enabled = enabled
         self.startC = startC
         self.fullC = fullC
         self.maxPercent = maxPercent
+        self.lookaheadSeconds = lookaheadSeconds
+        self.trendTauS = trendTauS
     }
 
-    private enum CodingKeys: String, CodingKey { case enabled, startC, fullC, maxPercent }
+    private enum CodingKeys: String, CodingKey { case enabled, startC, fullC, maxPercent, lookaheadSeconds, trendTauS }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(enabled: c.value(.enabled, default: true),
-                  startC: c.value(.startC, default: 35),
-                  fullC: c.value(.fullC, default: 42),
-                  maxPercent: c.value(.maxPercent, default: 60))
+                  startC: c.value(.startC, default: Self.defaultStartC),
+                  fullC: c.value(.fullC, default: Self.defaultFullC),
+                  maxPercent: c.value(.maxPercent, default: Self.defaultMaxPercent),
+                  lookaheadSeconds: c.value(.lookaheadSeconds, default: Self.defaultLookaheadSeconds),
+                  trendTauS: c.value(.trendTauS, default: Self.defaultTrendTauS))
     }
 
     public func normalized() -> BatterySettings {
         var copy = self
-        copy.startC = sanitized(copy.startC, in: 25...50, fallback: 35)
-        copy.fullC = sanitized(copy.fullC, in: (copy.startC + 1)...60, fallback: max(42, copy.startC + 1))
-        copy.maxPercent = sanitized(copy.maxPercent, in: 0...100, fallback: 60)
+        copy.startC = sanitized(copy.startC, in: 25...50, fallback: Self.defaultStartC)
+        copy.fullC = sanitized(copy.fullC, in: (copy.startC + 1)...60, fallback: max(Self.defaultFullC, copy.startC + 1))
+        copy.maxPercent = sanitized(copy.maxPercent, in: 0...100, fallback: Self.defaultMaxPercent)
+        copy.lookaheadSeconds = sanitized(copy.lookaheadSeconds, in: 0...600, fallback: Self.defaultLookaheadSeconds)
+        copy.trendTauS = sanitized(copy.trendTauS, in: 30...900, fallback: Self.defaultTrendTauS)
         return copy
     }
 }
@@ -550,7 +687,8 @@ public struct Policy: Codable, Equatable, Hashable, Sendable {
     /// Ceiling for the combined demand of Boost, Curve, Target and Smart Cooling (percent of the
     /// fan range). Sustained 100 % wears fans for little gain. Emergencies, Manual and Max ignore it.
     public var maxAutoPercent: Double
-    /// Fan demand from the level of SoC power (leads temperature by seconds).
+    /// Smart Cooling's thermal term: SoC power baseline plus a chip-temperature trim and the danger
+    /// rule (see `PowerFloorSettings`; the key keeps its old name).
     public var powerFloor: PowerFloorSettings
     /// Keep demand-driven fans running (not released) while on the power adapter.
     public var hold: HoldSettings

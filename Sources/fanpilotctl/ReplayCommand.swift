@@ -8,7 +8,8 @@ enum ReplayCommand {
     static func run(_ arguments: [String]) throws -> Int32 {
         var args = arguments
         let battery = CLISupport.takeFlag("--battery", from: &args)
-        let honour = CLISupport.takeFlag("--honour-idle-stop", from: &args)
+        _ = CLISupport.takeFlag("--honour-idle-stop", from: &args)     // the default now; still accepted
+        let honour = !CLISupport.takeFlag("--ignore-idle-stop", from: &args)
         let steps = CLISupport.takeFlag("--steps", from: &args)
         let policyPath = try CLISupport.takeOption("--policy", from: &args)
         guard args.count == 1 else { throw CLISupport.UsageError("replay needs exactly one samples CSV") }
@@ -50,6 +51,7 @@ enum ReplayCommand {
             ("released", String(format: "%.0f s", s.secondsReleased)),
             ("released while warm (>= 70 C)", String(format: "%.0f s", s.secondsReleasedWarm)),
             ("at full speed", String(format: "%.0f s", s.secondsAtFull)),
+            ("at or above 90 %", String(format: "%.0f s", s.secondsAtOrAbove90)),
             ("releases", "\(s.releases)"),
             ("seconds to full after load", s.secondsToFullAfterLoad.map { String(format: "%.1f s", $0) } ?? "never"),
             ("mean percent", String(format: "%.1f %%", s.meanPercent)),
@@ -70,7 +72,8 @@ enum ReplayCommand {
         case .ceiling?: return "ceiling"
         case .emergency?: return "emergency"
         case .lost?: return "lost"
-        case .powerFloor?: return "power"
+        case .thermal?: return "thermal"
+        case .danger?: return "danger"
         case .hold?: return "hold"
         case .idleStopped?: return "idle-stop"
         case .idle?: return "idle"

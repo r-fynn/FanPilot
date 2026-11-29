@@ -22,26 +22,21 @@ final class HoldPolicyTests: XCTestCase {
 
     private func allAuto(_ out: ControllerOutput) -> Bool { out.directives.allSatisfy { $0.command == .auto } }
 
-    // MARK: Power floor early end
+    // MARK: Thermal term input
 
-    /// The hot set includes rail sensors ("Other") that sit near 60 C at idle; the early end of the
-    /// power-floor hold must look at the chip (`highest`), or it never fires.
-    func testPowerFloorHoldEndsOnceTheChipIsCoolEvenWithWarmRails() {
+    /// The hot set includes rail sensors ("Other") that sit near 60 C at idle; the thermal trim must
+    /// look at the chip (`highest`), not the hot set.
+    func testTheTrimReadsTheChipNotTheRails() {
         var p = curvePolicy()
-        p.powerFloor = PowerFloorSettings(startW: 6, fullW: 10)
+        p.powerFloor = PowerFloorSettings()
         var h = harness(p)
-        h.powerW = 33
-        var hot = TemperatureInputs.uniform(80, sampledAt: 0)
-        XCTAssertEqual(h.step(to: 0, temps: hot).powerFloorPercent, 100)
-        h.powerW = 2
-        for t in 1...5 {
-            hot = TemperatureInputs.uniform(70, sampledAt: Double(t))
-            XCTAssertEqual(h.step(to: Double(t), temps: hot).powerFloorPercent, 100, "warm chip: still held")
-        }
-        var cool = TemperatureInputs.uniform(45, sampledAt: 6)
+        h.powerW = 12
+        var cool = TemperatureInputs.uniform(45, sampledAt: 0)
         cool.hotSetMax = 61
-        // The hold is over; what is left is the smoothed power still decaying (a few percent).
-        XCTAssertLessThan(h.step(to: 6, temps: cool).powerFloorPercent ?? 0, 10, "chip at 45 C: hold over, despite a 61 C rail")
+        let out = h.step(to: 0, temps: cool)
+        // Baseline at 12 W: 40 + 30 * 2/7 = 48.6 %; the chip 30 C below target trims the full -20 %.
+        XCTAssertEqual(out.powerFloorPercent ?? 0, 40 + 30.0 * 2 / 7 - 20, accuracy: 0.01)
+        XCTAssertEqual(out.driver(forFan: 0), .thermal(watts: 12, tempC: 45))
     }
 
     // MARK: Hold
@@ -167,7 +162,7 @@ final class HoldPolicyTests: XCTestCase {
         for i in h.fans.indices { h.fans[i].idleStopped = false }
         let out = h.step(to: 10, temp: 30)
         guard case .rpm? = out.directive(forFan: 0)?.command else { return XCTFail("\(out.directives)") }
-        XCTAssertEqual(out.driver(forFan: 0), .powerFloor(watts: 33))
+        XCTAssertEqual(out.driver(forFan: 0), .thermal(watts: 33, tempC: 30))
     }
 
     func testIdleStopWithZeroEngageDelayAlsoTakesTheNextTick() {
@@ -200,18 +195,19 @@ final class HoldPolicyTests: XCTestCase {
 
     // MARK: Power floor
 
-    func testPowerFloorDemandsFullAndEngagesAtOnce() {
+    /// 33 W is past the last baseline point (21 W, 100 %); at the 75 C target the trim adds nothing.
+    func testThermalTermAtHighPowerDemandsFullAndEngagesAtOnce() {
         var p = curvePolicy()
         p.powerFloor.enabled = true
         p.boost.engageDelaySeconds = 20
         var h = harness(p)
         h.powerW = 33
-        let first = h.step(to: 0, temp: 30)
+        let first = h.step(to: 0, temp: 75)
         guard case .rpm? = first.directive(forFan: 0)?.command else { return XCTFail("engage is immediate") }
-        XCTAssertEqual(first.driver(forFan: 0), .powerFloor(watts: 33))
+        XCTAssertEqual(first.driver(forFan: 0), .thermal(watts: 33, tempC: 75))
         XCTAssertEqual(first.powerFloorPercent ?? 0, 100, accuracy: 0.001)
         var out = first
-        for t in 1...12 { out = h.step(to: Double(t), temp: 30) }
+        for t in 1...12 { out = h.step(to: Double(t), temp: 75) }
         XCTAssertEqual(out.directive(forFan: 0)?.command, .rpm(TestFans.leftLimits.max.rounded()))
     }
 

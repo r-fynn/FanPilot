@@ -129,7 +129,9 @@ extension AppModel {
             case .feedforward: why = "set by power surge"
             case .ceiling(let cap): why = "held at \(Int(cap.rounded())) % limit"
             case .emergency: why = "safety limit"
-            case .powerFloor(let watts): why = "set by power (\(Int(watts.rounded())) W)"
+            case .thermal(let watts, let tempC):
+                why = "set by power (\(Int(watts.rounded())) W)" + (tempC.map { ", chip \(unit.format(celsius: $0))" } ?? "")
+            case .danger(let tempC): why = "chip hot and rising (\(unit.format(celsius: tempC)))"
             case .hold: why = "holding minimum (on adapter)"
             case .idleStopped: return "\(system) \u{00B7} waiting for macOS to start the fans"
             case .lost, .idle, nil: return system
@@ -160,7 +162,8 @@ extension AppModel {
         case .emergency: return "emergency"
         case .lost: return "lost"
         case .idle: return "idle"
-        case .powerFloor: return "power"
+        case .thermal: return "power"
+        case .danger: return "danger"
         case .hold: return "hold"
         case .idleStopped: return "idle-stop"
         case nil: return ""
