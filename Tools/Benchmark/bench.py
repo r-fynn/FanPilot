@@ -32,22 +32,41 @@ MIN_FIXED_PCT = 30  # lower fixed levels would run minutes of full load with the
 FAN_GRACE = 6.0  # seconds after a hold starts before the fan state is checked against the config
 FAN_TOL_PCT = 3.0  # allowed difference between the target and the requested percentage
 MISMATCH_SAMPLES = 3  # consecutive bad samples before a config is aborted
-# Shared heat limits for heavy jobs on this Mac (owned by llm-stack, see docs/thermal-envelope.md):
-# target = where jobs back off, ceiling = abort clock. Re-read on every sample so edits apply live.
+# Shared heat limits for heavy jobs on this Mac (owned by llm-stack, see docs/thermal-envelope.md).
+# thermal.json version 2; missing keys fall back to THERMAL_DEFAULTS. Re-read on every use so edits apply live.
 THERMAL_FILE = Path.home() / ".config/llm-stack/thermal.json"
-THERMAL_DEFAULTS = (90.0, 100.0)
-CEILING_ABORT_S = 120.0  # at or above the ceiling this long aborts the config
+THERMAL_DEFAULTS = {
+    "target_celsius": 90.0, "ceiling_celsius": 100.0, "emergency_celsius": 100.0,
+    "chip": {"start_below": 80.0, "slow_from": 85.0, "stop_at": 90.0, "resume_below": 80.0},
+    "battery": {"slow_from": 35.0, "stop_at": 40.0, "resume_below": 36.0},
+}
+CEILING_ABORT_S = 120.0  # at or above emergency_celsius (or with the failsafe active) this long aborts the config
 FAILSAFE_ABORT_S = 120.0  # compare mode: failsafe active this long aborts the arm
 
-
-def thermal_limits(path=None):
-    """(target, ceiling) in C from the shared file, falling back to the defaults on any problem."""
+def thermal_config(path=None):
+    """The v2 limits from the shared file, key by key falling back to THERMAL_DEFAULTS."""
+    cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in THERMAL_DEFAULTS.items()}
     try:
         d = json.loads(Path(path or THERMAL_FILE).read_text())
-        t, c = float(d["target_celsius"]), float(d["ceiling_celsius"])
-        return (t, c) if 40 <= t < c <= 120 else THERMAL_DEFAULTS
+        if not isinstance(d, dict):
+            return cfg
     except Exception:
-        return THERMAL_DEFAULTS
+        return cfg
+    for k, default in THERMAL_DEFAULTS.items():
+        if isinstance(default, dict):
+            sub = d.get(k)
+            for kk in default:
+                if isinstance(sub, dict) and _num(sub.get(kk)) and 0 < sub[kk] <= 150:
+                    cfg[k][kk] = float(sub[kk])
+        elif _num(d.get(k)) and 0 < d[k] <= 150:
+            cfg[k] = float(d[k])
+    return cfg
+
+def thermal_limits(path=None):
+    """Legacy (target, ceiling) in C; the defaults when the pair is inconsistent."""
+    c = thermal_config(path)
+    t, k = c["target_celsius"], c["ceiling_celsius"]
+    return (t, k) if 40 <= t < k <= 120 else (THERMAL_DEFAULTS["target_celsius"], THERMAL_DEFAULTS["ceiling_celsius"])
 HELD_MSG = "Set FanPilot to System (or quit the app) before benchmarking"
 
 SAMPLE_FIELDS = ["t", "elapsed", "hotset", "highest", "highestCPU", "averageCPU", "gpu_max", "battery_max",
@@ -257,18 +276,21 @@ class Sampler(threading.Thread):
         if bad and self.bad >= MISMATCH_SAMPLES:
             self.problem = bad
 
-    def check_heat(self, hotset, now=None):
-        """Abort the config once the hot set stays at or above the shared ceiling for CEILING_ABORT_S."""
-        if self.problem or not _num(hotset):
+    def check_heat(self, hotset, now=None, failsafe=False):
+        """Abort the config once the hot set stays at or above emergency_celsius, or the failsafe stays
+        active, for CEILING_ABORT_S. The normal stop limits never abort."""
+        if self.problem:
             return
         now = time.time() if now is None else now
-        _, ceiling = thermal_limits()
-        if hotset < ceiling:
+        emergency = thermal_config()["emergency_celsius"]
+        hot = _num(hotset) and hotset >= emergency
+        if not (hot or failsafe):
             self.hot_since = None
             return
         self.hot_since = self.hot_since or now
         if now - self.hot_since >= CEILING_ABORT_S:
-            self.problem = f"thermal ceiling: hot set >= {ceiling:.0f} C for {CEILING_ABORT_S:.0f} s"
+            self.problem = (f"thermal ceiling: hot set >= {emergency:.0f} C" if hot else "thermal ceiling: failsafe active") \
+                + f" for {CEILING_ABORT_S:.0f} s"
 
     def note_failsafe(self, active, now):
         """Abort the arm when the helper's failsafe stays active longer than FAILSAFE_ABORT_S."""
@@ -303,9 +325,9 @@ class Sampler(threading.Thread):
                 row["fan_pct_mean"] = mean([fan_pct(f) for f in fans])
                 row["fan_modes"] = ";".join(str(f.get("mode")) for f in fans)
                 self.verify(fans)
-                self.check_heat(row.get("hotset"))
+                fs = failsafe_active(self.ctl)
+                self.check_heat(row.get("hotset"), failsafe=fs)
                 if self.track_failsafe:
-                    fs = failsafe_active(self.ctl)
                     row["failsafe"] = int(fs)
                     self.note_failsafe(fs, began)
                     if self.forbid_manual:
@@ -395,19 +417,24 @@ def run_load(args, t0, deadline, stop=None, duty=None, reqs=None, prompt=None):
 # ---------------------------------------------------------------- phases
 
 def cooldown(ctl, args):
+    """Wait (fans on auto) until chip highest < chip.start_below (and --start-temp) and the battery is
+    below battery.resume_below. Returns the chip temperature."""
     ctl.auto()
     start = time.time()
     while True:
         try:
-            temp = read_temps(ctl)["hotset"]
+            t = read_temps(ctl)
+            temp, batt = t.get("highest"), t.get("battery_max")
         except Exception as e:
             log(f"sensor read failed during cooldown: {e}")
-            temp = None
+            temp = batt = None
         waited = time.time() - start
-        if temp is not None and temp <= min(args.start_temp, thermal_limits()[0]):
+        cfg = thermal_config()
+        if (temp is not None and temp < min(args.start_temp, cfg["chip"]["start_below"])
+                and (batt is None or batt < cfg["battery"]["resume_below"])):
             return temp
         if waited >= args.cooldown_max:
-            log(f"cooldown timeout after {waited:.0f}s (hot set {temp}); continuing")
+            log(f"cooldown timeout after {waited:.0f}s (chip {temp}, battery {batt}); continuing")
             return temp
         time.sleep(min(5, max(0.2, args.cooldown_max - waited)))
 
@@ -435,7 +462,7 @@ def run_config(ctl, args, cfg):
     try:
         log(f"=== config {cfg}: cooldown")
         start_temp = cooldown(ctl, args)
-        log(f"start hot set: {start_temp}")
+        log(f"start chip: {start_temp}")
         if cfg != "auto":
             if not prewarm(ctl, args):
                 raise RuntimeError(f"fans stayed stopped by macOS for {args.prewarm_max:.0f} s; cannot apply {cfg}%")
@@ -526,13 +553,13 @@ def fmt(v, nd=1):
     return "-" if v is None else f"{v:.{nd}f}"
 
 
-BATTERY_LIMIT_C = 35.0  # battery longevity target (docs/thermal-envelope.md)
 
 
 def thermal_verdict(rows, temp_key, batt_key, level_key):
     """Main goal: the lowest fixed fan level that keeps the chip (hot set) at or below the shared target
-    and the battery at or below BATTERY_LIMIT_C. rows: dicts with a numeric level. None if none does."""
+    and the battery at or below battery.slow_from. rows: dicts with a numeric level. None if none does."""
     target = thermal_limits()[0]
+    BATTERY_LIMIT_C = thermal_config()["battery"]["slow_from"]
     ok = sorted(int(r[level_key]) for r in rows
                 if _num(r.get(temp_key)) and r[temp_key] <= target
                 and (not _num(r.get(batt_key)) or r[batt_key] <= BATTERY_LIMIT_C))
@@ -642,7 +669,7 @@ def print_plan(args, configs):
     print(f"Plan: model={args.model} url={args.url} ctl={args.ctl}")
     for i, c in enumerate(configs, 1):
         how = "fans on auto" if c == "auto" else f"fanpilotctl set all {c}% --hold {int(args.duration + HOLD_MARGIN)}"
-        print(f"  {i}. {c:>4}: cooldown to <= {args.start_temp:g} C (max {args.cooldown_max:.0f}s), "
+        print(f"  {i}. {c:>4}: cooldown to chip < {min(args.start_temp, thermal_config()["chip"]["start_below"]):g} C, battery < {thermal_config()["battery"]["resume_below"]:g} C (max {args.cooldown_max:.0f}s), "
               f"then {args.duration:.0f}s load ({how})")
     print(f"Requests: POST /completion n_predict={args.n_predict} temperature=0 seed={args.seed} cache_prompt=false")
     print(f"Sampling every {args.sample_interval:g}s; cold window {args.cold_window:.0f}s, "
@@ -2048,10 +2075,20 @@ def self_test():
         (tdir / "t.json").write_text('{"target_celsius": 88, "ceiling_celsius": 99}')
         assert thermal_limits(tdir / "t.json") == (88.0, 99.0)
         (tdir / "bad.json").write_text('{"target_celsius": 100, "ceiling_celsius": 90}')
-        assert thermal_limits(tdir / "bad.json") == THERMAL_DEFAULTS
-        assert thermal_limits(tdir / "missing.json") == THERMAL_DEFAULTS
+        assert thermal_limits(tdir / "bad.json") == (90.0, 100.0)
+        assert thermal_limits(tdir / "missing.json") == (90.0, 100.0)
+        # v2 keys, with key-by-key fallback to the documented defaults
+        (tdir / "v2.json").write_text('{"version": 2, "chip": {"start_below": 75}, "battery": {"resume_below": 34.5}, '
+                                      '"emergency_celsius": 98}')
+        c2 = thermal_config(tdir / "v2.json")
+        assert c2["chip"] == {"start_below": 75.0, "slow_from": 85.0, "stop_at": 90.0, "resume_below": 80.0}, c2
+        assert c2["battery"] == {"slow_from": 35.0, "stop_at": 40.0, "resume_below": 34.5} and c2["emergency_celsius"] == 98.0
+        assert thermal_config(tdir / "missing.json") == THERMAL_DEFAULTS
         hs = Sampler(None, 1, 0, None)
-        ceiling = thermal_limits()[1]
+        ceiling = thermal_config()["emergency_celsius"]
+        fs_s = Sampler(None, 1, 0, None)   # an active failsafe alone starts the abort clock
+        fs_s.check_heat(60, now=500, failsafe=True); fs_s.check_heat(60, now=500 + CEILING_ABORT_S + 1, failsafe=True)
+        assert fs_s.problem and "failsafe" in fs_s.problem, fs_s.problem
         hs.check_heat(ceiling + 1, now=1000); hs.check_heat(ceiling - 1, now=1050)
         hs.check_heat(ceiling + 1, now=1060); hs.check_heat(ceiling + 2, now=1170)
         assert hs.problem is None, hs.problem   # dipped below at 1050: the clock restarted at 1060
@@ -2230,7 +2267,7 @@ def parse_args(argv=None):
     p.add_argument("--configs", default="auto,45,55,65,75,100",
                    help=f"auto or fixed percentages {MIN_FIXED_PCT}-100, comma separated")
     p.add_argument("--duration", type=float, default=480, help="load seconds per config")
-    p.add_argument("--start-temp", type=float, default=70, help="cool down to this failsafe hot-set C")
+    p.add_argument("--start-temp", type=float, default=70, help="cool down to below this chip (highest) C, also below thermal.json chip.start_below and battery below battery.resume_below")
     p.add_argument("--cooldown-max", type=float, default=300)
     p.add_argument("--prewarm-max", type=float, default=180,
                    help="max seconds of load to wait for macOS to spin the fans before a fixed level")

@@ -116,6 +116,7 @@ final class AppModel: ObservableObject {
     var lastPowerReadAt: TimeInterval?
     let notifier = Notifier()
     let logger = CSVLogger()
+    let thermalSnapshotWriter = ThermalSnapshotWriter()
     /// The last hour of temperatures, fan speed and power (main window strip) and today's totals.
     let history = HistoryStore()
     let hotKeys = HotKeyManager()

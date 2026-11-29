@@ -539,8 +539,8 @@ public struct BatterySettings: Codable, Equatable, Hashable, Sendable {
     /// between a fast and this slow average, so it reflects the last few minutes, not sensor steps).
     public var trendTauS: Double
 
-    public static let defaultStartC: Double = 30
-    public static let defaultFullC: Double = 33
+    public static let defaultStartC: Double = 33
+    public static let defaultFullC: Double = 36
     public static let defaultMaxPercent: Double = 100
     public static let defaultLookaheadSeconds: Double = 120
     public static let defaultTrendTauS: Double = 180

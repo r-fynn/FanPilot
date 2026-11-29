@@ -28,20 +28,20 @@ final class BatteryDemandTests: XCTestCase {
         XCTAssertNil(BatteryDemand.percent(batteryC: 50, settings: BatterySettings(maxPercent: 0)))
     }
 
-    func testDefaultsAskForFullSpeedByThirtyThree() {
+    func testDefaultsAskForFullSpeedByThirtySix() {
         let d = BatterySettings()
-        XCTAssertNil(BatteryDemand.percent(batteryC: 30, settings: d))
-        XCTAssertEqual(BatteryDemand.percent(batteryC: 31.5, settings: d)!, 50, accuracy: 1e-9)
-        XCTAssertEqual(BatteryDemand.percent(batteryC: 33, settings: d)!, 100, accuracy: 1e-9)
+        XCTAssertNil(BatteryDemand.percent(batteryC: 33, settings: d))
+        XCTAssertEqual(BatteryDemand.percent(batteryC: 34.5, settings: d)!, 50, accuracy: 1e-9)
+        XCTAssertEqual(BatteryDemand.percent(batteryC: 36, settings: d)!, 100, accuracy: 1e-9)
     }
 
     func testOnlyARisingTrendLooksAhead() {
         let d = BatterySettings()                                   // 120 s lookahead
-        // 31 C rising 0.5 C/min: judged as 32 C.
-        XCTAssertEqual(BatteryDemand.percent(batteryC: 31, slopeCPerS: 0.5 / 60, settings: d)!, 200.0 / 3, accuracy: 1e-6)
-        XCTAssertEqual(BatteryDemand.percent(batteryC: 31, slopeCPerS: -0.01, settings: d)!, 100.0 / 3, accuracy: 1e-6,
+        // 34 C rising 0.5 C/min: judged as 35 C.
+        XCTAssertEqual(BatteryDemand.percent(batteryC: 34, slopeCPerS: 0.5 / 60, settings: d)!, 200.0 / 3, accuracy: 1e-6)
+        XCTAssertEqual(BatteryDemand.percent(batteryC: 34, slopeCPerS: -0.01, settings: d)!, 100.0 / 3, accuracy: 1e-6,
                        "a cooling pack is judged by its reading")
-        XCTAssertNotNil(BatteryDemand.percent(batteryC: 29.5, slopeCPerS: 0.01, settings: d), "acts before 30 C")
+        XCTAssertNotNil(BatteryDemand.percent(batteryC: 32.5, slopeCPerS: 0.01, settings: d), "acts before 33 C")
     }
 
     func testTrendEstimatesASteadyRise() {

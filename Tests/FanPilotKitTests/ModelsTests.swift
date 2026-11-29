@@ -362,7 +362,7 @@ final class ModelsTests: XCTestCase {
     // MARK: Battery, feedforward and target settings
 
     func testNewSettingsDefaults() {
-        XCTAssertEqual(BatterySettings(), BatterySettings(enabled: true, startC: 30, fullC: 33, maxPercent: 100,
+        XCTAssertEqual(BatterySettings(), BatterySettings(enabled: true, startC: 33, fullC: 36, maxPercent: 100,
                                                           lookaheadSeconds: 120, trendTauS: 180))
         XCTAssertEqual(FeedforwardSettings(), FeedforwardSettings(enabled: true, deadbandW: 8, percentPerWatt: 3,
                                                                   maxPercent: 30, fastTauS: 2, slowTauS: 30))
@@ -505,8 +505,8 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(p.boost.goalDeadbandPercent, 1.5)
         XCTAssertEqual(p.curve.fallHysteresisC, 3)
         let fresh = try JSONDecoder().decode(Policy.self, from: Data("{}".utf8))
-        XCTAssertEqual(fresh.battery.startC, 30)
-        XCTAssertEqual(fresh.battery.fullC, 33)
+        XCTAssertEqual(fresh.battery.startC, 33)
+        XCTAssertEqual(fresh.battery.fullC, 36)
         XCTAssertEqual(fresh.battery.maxPercent, 100)
         XCTAssertEqual(fresh.boost.rampDownSeconds, 45)
         XCTAssertEqual(fresh.curve.points.map(\.tempC), [50, 60, 70, 78])

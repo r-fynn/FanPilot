@@ -345,6 +345,7 @@ extension AppModel {
         updateTargetUnreachable(output: output, infos: infos, now: now)
         updateSaturation(output: output, infos: infos, now: now)
         recordHistory()
+        writeThermalSnapshot(temps: inputsTemps, infos: infos, now: now)
 
         if output != lastOutput {
             let overridingBefore = isOverriding
@@ -352,6 +353,26 @@ extension AppModel {
             notifyBoostChange(output: output)
             if overridingBefore != isOverriding { refreshStatusItem() }
         }
+    }
+
+    /// Publishes the values this tick already has for other tools (see `ThermalSnapshot`); no extra reads.
+    private func writeThermalSnapshot(temps: TemperatureInputs, infos: [FanInfo], now: TimeInterval) {
+        let fans: [ThermalSnapshot.Fan]
+        if let status = helper.status, !status.fans.isEmpty {
+            fans = status.fans.map {
+                .init(index: $0.index, rpm: $0.actualRPM, mode: ThermalSnapshot.Fan.modeName($0.mode),
+                      held: $0.guardHold == true)
+            }
+        } else {
+            fans = infos.compactMap { info in
+                fanReading(info.index).map {
+                    .init(index: $0.index, rpm: $0.actualRPM, mode: ThermalSnapshot.Fan.modeName($0.mode), held: false)
+                }
+            }
+        }
+        thermalSnapshotWriter.write(ThermalSnapshot(
+            t: Date().timeIntervalSince1970, highest: temps.highest, hotset: temps.emergencyTemperature,
+            battery: temps.battery, socW: freshPower(now: now)?.socW, failsafe: helper.failsafe.active, fans: fans))
     }
 
     /// True once a Target fan has asked for the ceiling (`maxAutoPercent`, or 100 %) continuously for

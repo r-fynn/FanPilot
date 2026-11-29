@@ -1,0 +1,88 @@
+import Foundation
+
+/// The file other tools read for a fresh chip/battery temperature without calling the helper:
+/// `~/Library/Application Support/FanPilot/thermal-snapshot.json`, rewritten every control tick.
+/// Fields that are unknown encode as JSON null.
+public struct ThermalSnapshot: Equatable, Sendable {
+    public struct Fan: Equatable, Sendable {
+        public var index: Int
+        public var rpm: Double
+        /// "auto", "manual", "idle stop" or "unknown".
+        public var mode: String
+        /// The helper holds this fan (guard hold) at maximum.
+        public var held: Bool
+
+        public init(index: Int, rpm: Double, mode: String, held: Bool) {
+            self.index = index
+            self.rpm = rpm
+            self.mode = mode
+            self.held = held
+        }
+
+        public static func modeName(_ byte: Int) -> String {
+            switch byte {
+            case 0: return "auto"
+            case 1: return "manual"
+            case FanStatus.idleStopMode: return "idle stop"
+            default: return "unknown"
+            }
+        }
+    }
+
+    public var t: Double
+    public var highest: Double?
+    public var hotset: Double?
+    public var battery: Double?
+    public var socW: Double?
+    public var failsafe: Bool
+    public var fans: [Fan]
+
+    public init(t: Double, highest: Double?, hotset: Double?, battery: Double?, socW: Double?,
+                failsafe: Bool, fans: [Fan]) {
+        self.t = t
+        self.highest = highest
+        self.hotset = hotset
+        self.battery = battery
+        self.socW = socW
+        self.failsafe = failsafe
+        self.fans = fans
+    }
+
+    public static var defaultURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/FanPilot/thermal-snapshot.json")
+    }
+
+    /// `{"version":1,"t":...,"highest":...,"hotset":...,"battery":...,"socW":...,"failsafe":...,"fans":[...]}`
+    /// with nulls for unknown values (non-finite numbers count as unknown).
+    public func jsonData() -> Data {
+        func num(_ v: Double?) -> Any {
+            guard let v, v.isFinite else { return NSNull() }
+            return v
+        }
+        let object: [String: Any] = [
+            "version": 1,
+            "t": num(t),
+            "highest": num(highest),
+            "hotset": num(hotset),
+            "battery": num(battery),
+            "socW": num(socW),
+            "failsafe": failsafe,
+            "fans": fans.map { ["index": $0.index, "rpm": num($0.rpm), "mode": $0.mode, "held": $0.held] as [String: Any] },
+        ]
+        return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+    }
+
+    /// Writes to a temp file in the same directory, then renames over `url` (atomic for readers).
+    public static func write(_ data: Data, to url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temp = directory.appendingPathComponent(".\(url.lastPathComponent).\(ProcessInfo.processInfo.processIdentifier).tmp")
+        try data.write(to: temp)
+        if rename(temp.path, url.path) != 0 {
+            let code = errno
+            try? FileManager.default.removeItem(at: temp)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+    }
+}

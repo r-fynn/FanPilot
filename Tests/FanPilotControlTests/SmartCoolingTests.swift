@@ -110,14 +110,14 @@ final class SmartCoolingTests: XCTestCase {
             h.powerW = 3
             var out: ControllerOutput?
             for t in 0...600 {
-                let c = 27 + 0.0045 * Double(t)                        // 0.27 C per minute: 29.7 C at the end
+                let c = 30 + 0.0045 * Double(t)                        // 0.27 C per minute: 32.7 C at the end
                 out = h.step(to: Double(t), temps: temps(40, at: Double(t), battery: c))
             }
             return out?.batteryPercent
         }
-        XCTAssertNil(run(lookahead: 0), "29.7 C is below the 30 C start")
+        XCTAssertNil(run(lookahead: 0), "32.7 C is below the 33 C start")
         let ahead = run(lookahead: 120) ?? 0
-        // Slope 0.0045 C/s x 120 s = +0.54 C (the 3 min average has nearly caught up): ~30.2 C, ~7 %.
+        // Slope 0.0045 C/s x 120 s = +0.54 C (the 3 min average has nearly caught up): ~33.2 C, ~7 %.
         XCTAssertGreaterThan(ahead, 3)
         XCTAssertLessThan(ahead, 12)
     }
