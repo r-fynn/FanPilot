@@ -4,6 +4,7 @@
 """Passive, read-only thermal correlation logger."""
 import argparse
 import csv
+import signal
 from collections import deque
 import ctypes
 import json
@@ -68,8 +69,21 @@ def scan(source):
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError) as e:
         return {}, str(e)
 
+def save(path, rows):
+    """Write every scan so far (atomically), so an interruption loses at most one save interval."""
+    fields = META + list(dict.fromkeys(KEYS + sorted(k for row in rows for k in row if k not in META and k not in KEYS)))
+    tmp = path + '.tmp'
+    with open(tmp, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+    os.replace(tmp, path)
+
+
 def collect(args):
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     rows = []
+    last_save = time.monotonic()
     source = 'sensors'  # discover available TVh/TVm and storage keys before the short scans
     discovering = True
     get_pressure = pressure_reader()
@@ -95,15 +109,14 @@ def collect(args):
             row['fan_rpms'] = ';'.join(str(f.get('rpm', '')) for f in s.get('fans', []))
             row['thermal_pressure'] = get_pressure()
             rows.append(row)
+            if time.monotonic() - last_save >= 300:
+                save(args.output, rows)
+                last_save = time.monotonic()
             time.sleep(max(0, 1 - (time.monotonic() - tick)))
     except KeyboardInterrupt:
         print('Interrupted; saving collected scans.')
     finally:
-        fields = META + list(dict.fromkeys(KEYS + sorted(k for row in rows for k in row if k not in META and k not in KEYS)))
-        with open(args.output, 'w', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=fields)
-            w.writeheader()
-            w.writerows(rows)
+        save(args.output, rows)
         elapsed = time.monotonic() - start
         own = resource.getrusage(resource.RUSAGE_SELF)
         child = resource.getrusage(resource.RUSAGE_CHILDREN)
