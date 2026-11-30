@@ -5,7 +5,7 @@ This fork of [zyvren/FanPilot](https://github.com/zyvren/FanPilot) is tuned for 
 ## What differs from upstream
 
 - **Sensors.** Parked CPU clusters (placeholder readings 2.2 / 40.0 C) show as N/A instead of 40 C or disappearing; a missing or too-cold (< 10 C) sensor keeps its last valid value for 10 s, out-of-range hot values are never held. Battery and sensor diagnostics fixed.
-- **Failsafe.** Default trip point 100 C (`install_helper.sh --failsafe`, 85-100). Raw 1/64 C grid hotspot keys are counted 20 C lower in the hot set, because they run far above the filtered keys (see below).
+- **Failsafe.** Default trip point 100 C (`install_helper.sh --failsafe`, 85-100). On characterized Mac16,8 only, eligible raw 1/64 C grid hotspots may count 20 C lower as an explicit control policy, not a calibrated physical temperature (see [policy and snapshot v2](thermal-envelope.md#raw-hotspot-policy)). Other models use no shift.
 - **Control.** Battery-aware cooling, power feedforward (SoC power drives the target), configurable target gains, curve sensor freshness, Smart Cooling settings and live readouts in the app, an automatic speed ceiling setting, ramped mode switches.
 - **SoC power.** `SoCPowerReader` (IOReport Energy Model, no root) and `fanpilotctl power [--json]`; the app shows it and writes it to the CSV log.
 - **Updater.** "Check for Updates..." only reports whether upstream has a newer release or commits since the merge base (command and link shown); it never downloads or installs anything.

@@ -50,9 +50,9 @@ public struct TemperatureInputs: Equatable, Sendable {
     /// An empty CPU area falls back to the SoC die sensors, then to the overall figures.
     ///
     /// The hot set follows the helper's failsafe rules (`HotSetRules`): held readings do not count
-    /// and, with `shiftRawHotspots` (Apple Silicon), raw hotspot readings count
+    /// and, with explicit `shiftRawHotspots` opt-in (characterized Mac16,8), raw hotspot readings count
     /// `HotSetRules.rawHotspotOffsetC` lower while a filtered reading exists.
-    public init(readings: [SensorReading], sampledAt: TimeInterval, shiftRawHotspots: Bool = true) {
+    public init(readings: [SensorReading], sampledAt: TimeInterval, shiftRawHotspots: Bool = false) {
         var all: [Double] = []
         var cpu: [Double] = []
         var soc: [Double] = []
@@ -66,13 +66,13 @@ public struct TemperatureInputs: Equatable, Sendable {
         let hotReadings = readings.filter { Self.hotSetAreas.contains($0.sensor.area) && !$0.held }
         let shift = HotSetRules.hasFilteredReading(hotReadings.filter { $0.valid && ruled($0) }.map { $0.value })
         func hotValue(_ reading: SensorReading) -> Double {
-            ruled(reading) ? HotSetRules.effectiveTemperature(reading.value, shiftRaw: shift) : reading.value
+            ruled(reading) ? HotSetRules.effectiveTemperature(reading.value, key: reading.sensor.key, shiftRaw: shift) : reading.value
         }
 
         for reading in readings {
             // An over-range value on a hot-set sensor is invalid for display but must still push
             // towards cooling: fail towards more airflow, never less.
-            if reading.value.isFinite, reading.value >= Constants.maxValidTempC, !reading.held,
+            if reading.value.isFinite, reading.value >= Constants.maxValidTempC, reading.value < HotSetRules.garbageCeilingC, !reading.held,
                Self.hotSetAreas.contains(reading.sensor.area) {
                 hot = Swift.max(hot ?? -.infinity, hotValue(reading))
             }

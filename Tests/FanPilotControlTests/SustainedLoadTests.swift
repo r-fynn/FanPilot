@@ -70,7 +70,7 @@ final class SustainedLoadTests: XCTestCase {
             var readings = cores.enumerated().map { reading("Tp0\($0.offset)", .cpu, $0.element) }
             readings += hotspots.enumerated().map { reading("Tpx\($0.offset)", .cpu, $0.element) }
             readings.append(reading("TB0T", .battery, batteryC))
-            let temps = TemperatureInputs(readings: readings, sampledAt: Double(t))
+            let temps = TemperatureInputs(readings: readings, sampledAt: Double(t), shiftRawHotspots: true)
 
             h.powerW = power
             let out = h.step(to: Double(t), temps: temps)

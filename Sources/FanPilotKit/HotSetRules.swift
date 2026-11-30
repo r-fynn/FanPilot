@@ -1,18 +1,45 @@
 import Foundation
 
-/// Hot-set rules shared by the root helper's failsafe and the app's emergency / Target logic, so the
-/// two can never disagree about which temperature counts (docs/SPEC.md 3.4, 4.5 #6).
-///
-/// Raw hotspots: on the M4 Pro (`Mac16,8`) 43 keys (`TCMz`, `Tpx*`, `Tex*`, uncatalogued `Tp??`/`Te??`)
-/// report unfiltered digital thermal sensors on an exact 1/64 C grid. They read 16-22 C above the
-/// filtered keys at light load but only 6-14 C above them under heavy combined CPU+GPU load (where
-/// the filtered `TCMb`/`TVD0` genuinely reach 100-108 C with the fans at maximum). Taken at face
-/// value they would hold the failsafe on at every heavy workload; shifted down by
-/// `rawHotspotOffsetC` they still trip it, at trigger + 20 C, and the filtered keys carry the rest.
-///
-/// Judged per reading, not per key: `TCMz` is a maximum over raw and filtered keys and takes
-/// whichever wins, so it is on the grid only while a raw hotspot leads.
+/// Shared emergency rules. The raw offset is an operational policy, not a calibration.
 public enum HotSetRules {
+    public struct Policy: Equatable, Sendable {
+        public var name: String
+        public var offsetC: Double
+        public static func forModel(_ model: String) -> Policy {
+            model == "Mac16,8" ? Policy(name: "Mac16,8-raw-minus20", offsetC: -rawHotspotOffsetC)
+                : Policy(name: "unadjusted", offsetC: 0)
+        }
+    }
+    public static let referenceHoldSeconds: TimeInterval = 10
+    /// Keys that report a maximum over raw and filtered channels: on the grid only while a raw
+    /// hotspot leads, off it while a filtered key leads. They are judged per reading, never
+    /// remembered as filtered, or a raw lead would count unshifted for the rest of the run.
+    public static let mixedMaxKeys: Set<String> = ["TCMz"]
+    /// Preserve the decision briefly across reference loss; previously off-grid keys stay filtered
+    /// (except `mixedMaxKeys`).
+    public struct ShiftState: Sendable {
+        private var lastReference: TimeInterval?
+        public private(set) var filteredKeys: Set<String> = []
+        public init() {}
+        public mutating func update(samples: [(String, Double)], now: TimeInterval) -> Bool {
+            for (key, value) in samples where usableTemperature(value) != nil && !isOnRawGrid(value) {
+                if !mixedMaxKeys.contains(key) { filteredKeys.insert(key) }
+                lastReference = now
+            }
+            return lastReference.map { now >= $0 && now - $0 <= referenceHoldSeconds } ?? false
+        }
+    }
+    public static func isRawCandidate(_ key: String) -> Bool {
+        key == "TCMz" || key.hasPrefix("Tp") || key.hasPrefix("Te")
+    }
+    public static func isParked(_ key: String, _ value: Double) -> Bool {
+        (key.hasPrefix("Tp") || key.hasPrefix("Te")) && value == parkedPlaceholderC
+    }
+    public static func effectiveTemperature(_ value: Double, key: String, shiftRaw: Bool,
+                                            filteredKeys: Set<String> = []) -> Double {
+        effectiveTemperature(value, shiftRaw: shiftRaw && isRawCandidate(key) && !filteredKeys.contains(key))
+    }
+
     /// Key-name prefixes of CPU, GPU and SoC sensors, across Apple Silicon generations and Intel.
     /// `Tm` is memory on M1/M2 and CPU on M5; including it is harmless either way.
     public static let smcKeyPrefixes = ["Tp", "Te", "Tm", "Tg", "TC", "TG", "TVD", "TPD", "TRD", "TUD"]
@@ -20,7 +47,7 @@ public enum HotSetRules {
     public static let excludedSMCKeys: Set<String> = ["TCHP", "TPSP"]
     /// Anything at or above this is a garbage value, not a temperature.
     public static let garbageCeilingC: Double = 400
-    /// How much lower a raw hotspot reading counts. See the type comment.
+    /// Operational offset magnitude characterized only on Mac16,8 (docs/FORK.md).
     public static let rawHotspotOffsetC: Double = 20
     /// A parked core's `flt` key reads exactly this; it is a placeholder, not a raw reading.
     static let parkedPlaceholderC: Double = 40
@@ -54,8 +81,8 @@ public enum HotSetRules {
 
     /// True if any of `values` is a usable filtered (off-grid) temperature. Shifting raw readings
     /// needs such a reference: a Mac whose sensors all sit on the grid keeps the plain values.
-    /// Evaluated per sample rather than once at discovery, so a reference that appears or vanishes
-    /// later (a parked cluster at discovery time, a key that only reports under load) is picked up.
+    /// Stateless convenience for explicit-policy callers. Hardware providers use `ShiftState`
+    /// with a monotonic reference hold and per-key filtered history.
     public static func hasFilteredReading<S: Sequence>(_ values: S) -> Bool where S.Element == Double {
         values.contains { usableTemperature($0) != nil && !isOnRawGrid($0) }
     }

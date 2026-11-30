@@ -4,8 +4,8 @@ import FanPilotKit
 /// Target mode: a PI controller that finds the least fan speed holding the hot set (hottest CPU,
 /// GPU or SoC die sensor, `TemperatureInputs.emergencyTemperature`) at the target temperature.
 /// That value is judged like the helper's failsafe judges it: raw hotspot keys count
-/// `HotSetRules.rawHotspotOffsetC` lower, so Target regulates the real (filtered) die temperature
-/// rather than chasing hotspot spikes 6-22 C above it; hence `Policy.targetTempRange` 70...100.
+/// lower under the characterized model policy. This is an effective control value, not a
+/// calibrated physical die temperature; see `HotSetRules`.
 ///
 /// The proportional part reacts at once to a temperature above the target; the integral part
 /// slowly settles on the speed the current load needs, then holds it. Below the target both parts

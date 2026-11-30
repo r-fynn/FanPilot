@@ -50,9 +50,9 @@ public struct SensorAggregates: Equatable, Sendable {
     }
 
     /// Computes all aggregates from one pass of readings.
-    /// - Parameter shiftRawHotspots: apply the raw-hotspot rule to the hot set. True on Apple
-    ///   Silicon (`flt` keys); Intel's `sp78` keys sit on a 1/256 C grid and must not be judged by it.
-    public static func compute(from readings: [SensorReading], shiftRawHotspots: Bool = true) -> SensorAggregates {
+    /// - Parameter shiftRawHotspots: explicit opt-in for characterized Mac16,8 `flt` keys.
+    ///   Engines select the policy by hardware model; unknown models and Intel stay unadjusted.
+    public static func compute(from readings: [SensorReading], shiftRawHotspots: Bool = false, shiftDecision: Bool? = nil, filteredKeys: Set<String> = []) -> SensorAggregates {
         var result = SensorAggregates()
 
         let curated = readings.filter { $0.valid && $0.sensor.area != .other }
@@ -77,8 +77,8 @@ public struct SensorAggregates: Equatable, Sendable {
         }
 
         let hot = readings.filter { HotSet.contains($0.sensor) && !$0.held }
-        for (reading, value) in zip(hot, hotSetValues(hot, shiftRawHotspots: shiftRawHotspots, reference: readings)) {
-            let usable = reading.valid || (reading.value.isFinite && reading.value >= Constants.maxValidTempC)
+        for (reading, value) in zip(hot, hotSetValues(hot, shiftRawHotspots: shiftRawHotspots, reference: readings, shiftDecision: shiftDecision, filteredKeys: filteredKeys)) {
+            let usable = HotSetRules.usableTemperature(reading.value) != nil
             guard usable else { continue }
             if reading.valid { result.hotSetValidCount += 1 }
             if result.hotSetMax == nil || value > result.hotSetMax! {
@@ -91,11 +91,11 @@ public struct SensorAggregates: Equatable, Sendable {
 
     /// What each of `readings` counts as in the hot set: raw hotspots `HotSetRules.rawHotspotOffsetC`
     /// lower when `reference` (the whole sample) holds a live filtered hot-set reading.
-    static func hotSetValues(_ readings: [SensorReading], shiftRawHotspots: Bool, reference: [SensorReading]) -> [Double] {
-        let shift = shiftRawHotspots && HotSetRules.hasFilteredReading(
-            reference.filter { HotSet.contains($0.sensor) && !$0.held && $0.valid && followsRawRule($0) }.map { $0.value })
+    static func hotSetValues(_ readings: [SensorReading], shiftRawHotspots: Bool, reference: [SensorReading], shiftDecision: Bool? = nil, filteredKeys: Set<String> = []) -> [Double] {
+        let shift = shiftRawHotspots && (shiftDecision ?? HotSetRules.hasFilteredReading(
+            reference.filter { HotSet.contains($0.sensor) && !$0.held && $0.valid && followsRawRule($0) }.map { $0.value }))
         return readings.map {
-            followsRawRule($0) ? HotSetRules.effectiveTemperature($0.value, shiftRaw: shift) : $0.value
+            followsRawRule($0) ? HotSetRules.effectiveTemperature($0.value, key: $0.sensor.key, shiftRaw: shift, filteredKeys: filteredKeys) : $0.value
         }
     }
 

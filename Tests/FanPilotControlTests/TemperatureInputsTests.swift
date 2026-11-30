@@ -78,7 +78,7 @@ final class TemperatureInputsTests: XCTestCase {
         // Raw hotspot (on the 1/64 C grid) with a filtered reference: counts 20 C lower.
         let shifted = TemperatureInputs(readings: [
             reading("Tp01", .cpu, 84.13627), reading("Tp0X", .cpu, 106.828125),
-        ], sampledAt: 0)
+        ], sampledAt: 0, shiftRawHotspots: true)
         XCTAssertEqual(shifted.hotSetMax ?? 0, 86.828125, accuracy: 1e-9)
         XCTAssertEqual(shifted.highestCPU, 106.828125, "display aggregates show the real number")
         // A held value is not a live temperature: it does not drive the emergency or Target.

@@ -1,4 +1,5 @@
 import FanPilotKit
+import FanPilotSensors
 import Foundation
 
 /// What the failsafe sees (docs/SPEC.md 3.4, 4.5 #6).
@@ -47,14 +48,13 @@ public final class SMCHotSetReader: HotSetProvider {
     /// each other within a few degrees; reading every one each second costs about 30 ms for no gain,
     /// so large families are sampled evenly (first and last key always included).
     public static let maxKeysPerFamily = 12
-    /// Raw (unfiltered) hotspot readings count this much lower when a filtered reference exists. On
-    /// the M4 Pro (`Mac16,8`) the raw keys (`TCMz`, `Tpx*`, `Tex*`, uncatalogued `Tp??`/`Te??`) read
-    /// 16-22 C above the filtered keys at light load but only 6-14 C above them under heavy load, so
-    /// the shift is generous when idle and conservative when it matters; the filtered keys (which
-    /// genuinely reach 100-108 C under combined CPU+GPU load) carry the failsafe there. The rule
-    /// lives in `HotSetRules` so the app's emergency and Target logic apply exactly the same one.
+    /// Mac16,8 operational offset magnitude; shifted results are policy values, not physical
+    /// temperatures. Other models use zero offset. See `HotSetRules.Policy` and thermal-envelope.md.
     public static let rawHotspotOffsetC = HotSetRules.rawHotspotOffsetC
 
+    private let policy: HotSetRules.Policy
+    private let uptime: () -> TimeInterval
+    private var shiftState = HotSetRules.ShiftState()
     private let smc: SMCClient
     private let includeHID: Bool
     private var keys: [FourCC] = []
@@ -67,7 +67,10 @@ public final class SMCHotSetReader: HotSetProvider {
         value.info.type == .flt && HotSetRules.isRawHotspot(celsius)
     }
 
-    public init(smc: SMCClient, includeHID: Bool = true) {
+    public init(smc: SMCClient, includeHID: Bool = true, model: String = HardwareInfo.current().model,
+                uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.policy = .forModel(model)
+        self.uptime = uptime
         self.smc = smc
         self.includeHID = includeHID
     }
@@ -106,7 +109,7 @@ public final class SMCHotSetReader: HotSetProvider {
         }
         keys = families.keys.sorted().flatMap { Self.sampled(families[$0] ?? [], limit: Self.maxKeysPerFamily) }
         HelperLog.info("hot set: \(keys.count) of \(candidates) SMC sensors" + (includeHID ? " plus HID die sensors" : "")
-                       + ", raw hotspot readings count \(Int(Self.rawHotspotOffsetC)) C lower while filtered readings exist")
+                       + ", policy=\(policy.name), raw C + offset \(policy.offsetC) C; raw threshold = failsafe trigger - offset; reference hold \(HotSetRules.referenceHoldSeconds)s")
     }
 
     public func read() -> HotSetReading {
@@ -123,18 +126,22 @@ public final class SMCHotSetReader: HotSetProvider {
             }
         }
 
-        // Every key is read on every pass anyway, so whether a filtered reference exists is decided
-        // from this very sample: it follows the machine instead of a snapshot taken at discovery
-        // (when a cluster may have been parked).
+        // Independent hardware samples renew a short monotonic reference hold. The app's
+        // cache or classification cannot renew this reader's decision.
         var samples: [(key: FourCC, value: SMCValue, number: Double)] = []
         for key in keys {
             guard let value = try? smc.read(key), let number = value.numericValue else { continue }
+            guard Self.usableTemperature(number) != nil,
+                  !(value.info.type == .flt && HotSetRules.isParked(key.string, number)) else { continue }
             samples.append((key, value, number))
         }
-        let shiftsRawReadings = HotSetRules.hasFilteredReading(samples.filter { $0.value.info.type == .flt }.map(\.number))
+        let reference = shiftState.update(samples: samples.filter { $0.value.info.type == .flt }
+            .map { ($0.key.string, $0.number) }, now: uptime())
+        let shiftsRawReadings = policy.offsetC != 0 && reference
         for (key, value, number) in samples {
-            if shiftsRawReadings, Self.isRawReading(value, number) {
-                consider(number - Self.rawHotspotOffsetC, "\(key.string) (raw \(String(format: "%.1f", number)) C)")
+            if shiftsRawReadings, Self.isRawReading(value, number), HotSetRules.isRawCandidate(key.string),
+               !shiftState.filteredKeys.contains(key.string) {
+                consider(number - Self.rawHotspotOffsetC, "\(key.string) (raw \(String(format: "%.1f", number)) C + policy offset \(policy.offsetC) C; \(policy.name))")
             } else {
                 consider(number, key.string)
             }

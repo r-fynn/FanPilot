@@ -144,6 +144,9 @@ public final class HelperRuntime {
 
         let smc = try IOKitSMC(access: options.readOnly ? .readOnly : .readWrite)
         // Two independent hot-set classifiers; the failsafe uses the hotter of the two.
+        let rawPolicy = HotSetRules.Policy.forModel(HardwareInfo.current().model)
+        let effectiveTrigger = options.failsafeTestC.map { min(config.failsafeTempC, max(40, $0)) } ?? config.failsafeTempC
+        HelperLog.info("hot-set policy=\(rawPolicy.name), offset=\(rawPolicy.offsetC) C; effective trigger=\(effectiveTrigger) C, shifted raw trigger=\(effectiveTrigger - rawPolicy.offsetC) C (policy, not a component limit)")
         let hotSet = CompositeHotSetProvider([
             SensorsHotSetProvider(smc: smc),
             SMCHotSetReader(smc: smc, includeHID: false),

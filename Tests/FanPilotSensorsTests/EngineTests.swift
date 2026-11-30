@@ -57,8 +57,8 @@ final class SensorEngineTests: XCTestCase {
         XCTAssertEqual(snapshot.reading(id: "smc:Tp0G")?.valid, true, "a too-cold reading holds the last value briefly")
         let later = engine.refresh(now: t0.addingTimeInterval(SensorEngine.missingHoldSeconds + 2), uptime: SensorEngine.missingHoldSeconds + 2)
         XCTAssertEqual(later.reading(id: "smc:Tp0G")?.valid, false)
-        XCTAssertEqual(snapshot.aggregates.hotSetMax, 111,
-                       "131.0 is on the raw grid and filtered readings exist: it counts 20 C lower, still past the failsafe")
+        XCTAssertEqual(snapshot.aggregates.hotSetMax, 131,
+                       "M5 is uncharacterized for the raw offset; full severity is retained")
         XCTAssertLessThan(snapshot.aggregates.highestCPU ?? 999, 100, "display aggregates ignore N/A readings")
         XCTAssertLessThan(snapshot.sessionMax["smc:Tm0G"] ?? 0, 100, "an invalid reading never raises the session max")
     }

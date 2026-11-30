@@ -212,7 +212,7 @@ final class PlannerTests: XCTestCase {
         XCTAssertTrue(HotSet.contains(sensor("TCMb", .other)))
         XCTAssertTrue(HotSet.contains(sensor("Tp00", .other)))
         XCTAssertFalse(HotSet.contains(sensor("Ta00", .other)))
-        // Only the helper's key families (`HotSetRules.isHotSMCKey`): a peak-hold rail and skin keys are not.
+        // Only the helper's key families (`HotSetRules.isHotSMCKey`): TVMR and Ts keys are outside the selected set (semantics unresolved).
         XCTAssertTrue(HotSet.contains(sensor("TCMz", .other)))
         XCTAssertFalse(HotSet.contains(sensor("TVMR", .other)))
         XCTAssertFalse(HotSet.contains(sensor("Ts0I", .other)))

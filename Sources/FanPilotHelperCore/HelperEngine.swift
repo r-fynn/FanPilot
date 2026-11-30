@@ -707,7 +707,7 @@ public final class HelperEngine {
         switch transition {
         case .enteredHot(let temp):
             tripSensor = Self.shortSensorName(reading.hottest)
-            HelperLog.critical("FAILSAFE: \(reading.hottest ?? "hot set") at \(String(format: "%.1f", temp)) C >= \(Int(failsafe.triggerC)) C, forcing all fans to maximum")
+            HelperLog.critical("FAILSAFE: \(reading.hottest ?? "hot set") effective policy value \(String(format: "%.1f", temp)) C >= \(Int(failsafe.triggerC)) C, forcing all fans to maximum")
             recordError("failsafe: \(String(format: "%.1f", temp)) C, fans forced to maximum")
             forceMissingFansToMaximum(now: now)
         case .cleared:

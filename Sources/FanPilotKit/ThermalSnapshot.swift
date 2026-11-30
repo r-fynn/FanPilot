@@ -34,6 +34,16 @@ public struct ThermalSnapshot: Equatable, Sendable {
     public var hotset: Double?
     /// Id of the sensor behind `hotset` (`smc:TVD0`), nil if unknown.
     public var hotsetSensor: String?
+    public var dieMax: Double?
+    public var tvd0: Double?
+    public var tcmb: Double?
+    public var rawHotspotMax: Double?
+    public var tvmr: Double?
+    public var tvmrLower: Double?
+    public var hotsetEffective: Double? { hotset }
+    public var hotsetRawC: Double?
+    public var hotsetSampledAt: Double?
+    public var hotsetFallback: Bool = false
     public var battery: Double?
     public var socW: Double?
     public var failsafe: Bool
@@ -56,7 +66,7 @@ public struct ThermalSnapshot: Equatable, Sendable {
             .appendingPathComponent("Library/Application Support/FanPilot/thermal-snapshot.json")
     }
 
-    /// `{"version":1,"t":...,"highest":...,"hotset":...,"hotsetSensor":...,"battery":...,"socW":...,"failsafe":...,"fans":[...]}`
+    /// Compatibility fields plus v2 measurements: `{"version":2,"t":...,"highest":...,"hotset":...,"hotsetSensor":...,"battery":...,"socW":...,"failsafe":...,"fans":[...]}`
     /// with nulls for unknown values (non-finite numbers count as unknown).
     public func jsonData() -> Data {
         func num(_ v: Double?) -> Any {
@@ -64,7 +74,11 @@ public struct ThermalSnapshot: Equatable, Sendable {
             return v
         }
         let object: [String: Any] = [
-            "version": 1,
+            "version": 2,
+            "dieMax": num(dieMax), "tvd0": num(tvd0), "tcmb": num(tcmb),
+            "rawHotspotMax": num(rawHotspotMax), "tvmr": num(tvmr), "tvmrLower": num(tvmrLower),
+            "hotsetEffective": num(hotsetEffective), "hotsetRawC": num(hotsetRawC),
+            "hotsetSampledAt": num(hotsetSampledAt), "hotsetFallback": hotsetFallback,
             "t": num(t),
             "highest": num(highest),
             "hotset": num(hotset),

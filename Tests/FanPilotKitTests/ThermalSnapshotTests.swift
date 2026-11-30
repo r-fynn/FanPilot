@@ -8,10 +8,15 @@ final class ThermalSnapshotTests: XCTestCase {
                                        .init(index: 1, rpm: 0, mode: ThermalSnapshot.Fan.modeName(3), held: false)],
                                 hotsetSensor: "smc:TVD0")
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: s.jsonData()) as? [String: Any])
-        XCTAssertEqual(Set(obj.keys), ["version", "t", "highest", "hotset", "hotsetSensor", "battery", "socW", "failsafe", "fans"])
-        XCTAssertEqual(obj["version"] as? Int, 1)
+        XCTAssertEqual(Set(obj.keys), ["version", "t", "highest", "hotset", "hotsetSensor", "battery", "socW", "failsafe", "fans", "dieMax", "tvd0", "tcmb", "rawHotspotMax", "tvmr", "tvmrLower", "hotsetEffective", "hotsetRawC", "hotsetSampledAt", "hotsetFallback"])
+        XCTAssertEqual(obj["version"] as? Int, 2)
         XCTAssertEqual(obj["highest"] as? Double, 63.2)
         XCTAssertEqual(obj["hotsetSensor"] as? String, "smc:TVD0")
+        XCTAssertEqual(obj["hotsetEffective"] as? Double, 66)
+        XCTAssertEqual(obj["hotsetFallback"] as? Bool, false)
+        for key in ["dieMax", "tvd0", "tcmb", "rawHotspotMax", "tvmr", "tvmrLower", "hotsetRawC", "hotsetSampledAt"] {
+            XCTAssertTrue(obj[key] is NSNull, key)
+        }
         XCTAssertTrue(obj["battery"] is NSNull)
         XCTAssertTrue(obj["socW"] is NSNull)
         XCTAssertEqual(obj["failsafe"] as? Bool, false)
@@ -25,6 +30,24 @@ final class ThermalSnapshotTests: XCTestCase {
         let unknown = ThermalSnapshot(t: 1, highest: nil, hotset: nil, battery: nil, socW: nil, failsafe: false, fans: [])
         let unknownObj = try XCTUnwrap(JSONSerialization.jsonObject(with: unknown.jsonData()) as? [String: Any])
         XCTAssertTrue(unknownObj["hotsetSensor"] is NSNull)
+    }
+
+    func testV2MeasurementsEncodeValuesAndNonFiniteAsNull() throws {
+        var s = ThermalSnapshot(t: 123, highest: 90, hotset: 95, battery: nil, socW: nil,
+                                failsafe: true, fans: [], hotsetSensor: "smc:TCMz")
+        s.dieMax = 90; s.tvd0 = 91; s.tcmb = 92; s.rawHotspotMax = 115
+        s.tvmr = 107; s.tvmrLower = 68; s.hotsetRawC = 115; s.hotsetSampledAt = 122
+        s.hotsetFallback = true
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: s.jsonData()) as? [String: Any])
+        for (key, value) in ["dieMax": 90.0, "tvd0": 91, "tcmb": 92, "rawHotspotMax": 115,
+                             "tvmr": 107, "tvmrLower": 68, "hotsetEffective": 95,
+                             "hotsetRawC": 115, "hotsetSampledAt": 122] {
+            XCTAssertEqual(obj[key] as? Double, value, key)
+        }
+        XCTAssertEqual(obj["hotsetFallback"] as? Bool, true)
+        s.dieMax = .nan; s.tvmr = .infinity; s.hotsetSampledAt = -.infinity
+        let invalid = try XCTUnwrap(JSONSerialization.jsonObject(with: s.jsonData()) as? [String: Any])
+        for key in ["dieMax", "tvmr", "hotsetSampledAt"] { XCTAssertTrue(invalid[key] is NSNull) }
     }
 
     func testAtomicWriteReplacesFile() throws {

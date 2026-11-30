@@ -119,8 +119,8 @@ public enum SensorPlanner {
 ///
 /// The "Other" keys are exactly the helper's (`HotSetRules.isHotSMCKey`), so the app's emergency and
 /// Target logic never see a sensor the failsafe ignores. A wider prefix list (`TV*`, `Ts*`, `ftP*`)
-/// once let `TVMR`, a slow peak-hold rail on the M4 Pro that reads 20-30 C above every die sensor
-/// under load (101.4 C while the die was at 81 C), become the app's hot set.
+/// once admitted TVMR. TVMR is outside FanPilot's selected emergency/hot set; its
+/// semantics remain unresolved (iSMC: "Virtual Memory"), not established as false or stale.
 public enum HotSet {
     public static func contains(_ sensor: Sensor) -> Bool {
         switch sensor.area {

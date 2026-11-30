@@ -61,7 +61,7 @@ public final class SensorEngine: @unchecked Sendable {
     private var sessionMax: [String: Double] = [:]
     /// Last valid value of each sensor and when it was read (monotonic seconds, see `uptime`), for
     /// `missingHoldSeconds`.
-    private var lastValid: [String: (value: Double, at: TimeInterval)] = [:]
+    private var lastValid: [String: (value: Double, at: TimeInterval, sampledAt: Double?)] = [:]
     /// Monotonic clock for the hold. Wall-clock time can step (NTP, the user, wake) and a step
     /// forward would cut the hold short while a step back would extend it indefinitely.
     private let uptime: @Sendable () -> TimeInterval
@@ -82,9 +82,13 @@ public final class SensorEngine: @unchecked Sendable {
     private var lastOtherPass: Date?
     private var watchedOther: Set<String> = []
     private var smcValueCache: [String: Double] = [:]
-    /// Sensors the user depends on (menu bar slots, pins, Boost rules, the curve). They are read on
-    /// every refresh whatever group they are in, so a value shown or acted on is never older than the
-    /// update interval.
+    /// Original wall-clock observation times, preserved across carried values.
+    private var sampledAt: [String: Double] = [:]
+    private var hotSetShift = HotSetRules.ShiftState()
+    public static func pinnedKeys(model: String) -> Set<String> {
+        model == "Mac16,8" ? ["TVD0", "TCMb", "TVMR", "TVMr"] : []
+    }
+    /// User-selected sensors read every refresh, in addition to the model's telemetry pins.
     private var priorityIDs: Set<String> = []
 
     public init(smc: SMCClient,
@@ -210,6 +214,7 @@ public final class SensorEngine: @unchecked Sendable {
             var latest: [String: Double] = [:]
             for sample in hidProvider(wanted) where wanted.contains(sample.name) { latest[sample.name] = sample.value }
             hidValues = latest
+            for key in wanted { sampledAt["hid:" + key] = latest[key] == nil ? nil : now.timeIntervalSince1970 }
             lastHIDPass = now
         }
 
@@ -218,11 +223,14 @@ public final class SensorEngine: @unchecked Sendable {
         var toRead: [FourCC] = []
         for sensor in plan.sensors where sensor.source == .smc {
             let carried = sensor.area == .other && !otherDue && !watchedOther.contains(sensor.id)
-                && !priorityIDs.contains(sensor.id) && smcValueCache[sensor.key] != nil
+                && !priorityIDs.contains(sensor.id) && !Self.pinnedKeys(model: hardware.model).contains(sensor.key) && smcValueCache[sensor.key] != nil
             if !carried, let key = FourCC(sensor.key) { toRead.append(key) }
         }
         let fresh = smcReader.readValues(toRead)
-        for key in toRead { smcValueCache[key.string] = fresh[key] }
+        for key in toRead {
+            smcValueCache[key.string] = fresh[key]
+            sampledAt["smc:" + key.string] = fresh[key] == nil ? nil : now.timeIntervalSince1970
+        }
 
         var readings: [SensorReading] = []
         readings.reserveCapacity(plan.sensors.count)
@@ -235,7 +243,7 @@ public final class SensorEngine: @unchecked Sendable {
             guard let raw, !raw.isNaN, raw >= Constants.minValidTempC else {
                 if let held = lastValid[sensor.id], monotonic - held.at <= Self.missingHoldSeconds,
                    monotonic >= held.at {
-                    readings.append(SensorReading(sensor: sensor, value: held.value, valid: true, held: true))
+                    readings.append(SensorReading(sensor: sensor, value: held.value, valid: true, held: true, sampledAt: held.sampledAt))
                 } else {
                     readings.append(.unavailable(sensor))
                 }
@@ -244,25 +252,29 @@ public final class SensorEngine: @unchecked Sendable {
             // `value` keeps the raw number even when invalid so out-of-range hot readings stay
             // visible to the failsafe; `valid` is what display code must check.
             let valid = Constants.isValidTemperature(raw)
-            readings.append(SensorReading(sensor: sensor, value: raw, valid: valid))
+            readings.append(SensorReading(sensor: sensor, value: raw, valid: valid, sampledAt: sampledAt[sensor.id]))
             if valid {
                 sessionMax[sensor.id] = max(sessionMax[sensor.id] ?? -.infinity, raw)
-                lastValid[sensor.id] = (raw, monotonic)
+                lastValid[sensor.id] = (raw, monotonic, sampledAt[sensor.id])
             }
         }
 
+        let shift = hotSetShift.update(samples: readings.filter {
+            !$0.held && HotSet.contains($0.sensor) && $0.sensor.source == .smc
+                && $0.sampledAt == now.timeIntervalSince1970
+        }.map { ($0.sensor.key, $0.value) }, now: monotonic)
         if otherDue {
             lastOtherPass = now
-            watchedOther = hottestOtherSensors(in: readings)
+            watchedOther = hottestOtherSensors(in: readings, shift: shift)
         }
-
         let fanReadings = fanReader.readAll()
         sequence += 1
         return SensorSnapshot(sequence: sequence,
                               timestamp: now,
                               readings: readings,
                               aggregates: SensorAggregates.compute(from: readings,
-                                                                   shiftRawHotspots: hardware.isAppleSilicon),
+                                                                   shiftRawHotspots: hardware.isAppleSilicon && HotSetRules.Policy.forModel(hardware.model).offsetC != 0,
+                                                                   shiftDecision: shift, filteredKeys: hotSetShift.filteredKeys),
                               fanInfos: fanReader.fans,
                               fans: fanReadings,
                               sessionMax: sessionMax,
@@ -270,7 +282,7 @@ public final class SensorEngine: @unchecked Sendable {
     }
 
     /// The ids of the `watchedOtherCount` hottest failsafe-relevant sensors in the "Other" group.
-    private func hottestOtherSensors(in readings: [SensorReading]) -> Set<String> {
+    private func hottestOtherSensors(in readings: [SensorReading], shift: Bool) -> Set<String> {
         guard policy.watchedOtherCount > 0 else { return [] }
         let candidates = readings.filter {
             $0.sensor.area == .other && $0.sensor.source == .smc && HotSet.contains($0.sensor) && $0.value.isFinite
@@ -279,8 +291,8 @@ public final class SensorEngine: @unchecked Sendable {
         // dozens of raw hotspots (`Tp??`, `TCMz`) read 10-20 C above the filtered rails (`TVD0`,
         // `TCMb`) that actually lead the hot set, and ranking raw numbers left those rails carried
         // over for the whole `otherInterval`.
-        let effective = SensorAggregates.hotSetValues(candidates, shiftRawHotspots: hardware.isAppleSilicon,
-                                                      reference: readings)
+        let effective = SensorAggregates.hotSetValues(candidates, shiftRawHotspots: hardware.isAppleSilicon && HotSetRules.Policy.forModel(hardware.model).offsetC != 0,
+                                                      reference: readings, shiftDecision: shift, filteredKeys: hotSetShift.filteredKeys)
         let hottest = zip(candidates, effective).sorted { $0.1 > $1.1 }.prefix(policy.watchedOtherCount)
         return Set(hottest.map(\.0.sensor.id))
     }

@@ -3,7 +3,7 @@
 Proposal from the FanPilot session for the sessions in #heavy-gpu. Measured 2026-11-27.
 
 ## Facts (measured)
-- With the fans at maximum, die temperature follows SoC power at about 1.2 C per W:
+- With the fans at maximum, the effective hot-set value follows SoC power at about 1.2 C per W:
   SoC 36 W (GPU 25) -> failsafeHotSet 93.6 C; SoC 43 W (CPU 24 + GPU 16) -> 103-108 C.
 - The fans are already at maximum during this load. Cooling cannot be increased; only heat can be reduced.
 - macOS thermal pressure stayed 0 (nominal) at 103 C, so macOS does not protect us below that level.
@@ -17,8 +17,9 @@ Proposal from the FanPilot session for the sessions in #heavy-gpu. Measured 2026
   The battery idles near 31 C in a 30 C room, so a 33 C limit would throttle constantly.
 
 ## Envelope (limits v2)
-- Chip temperature = `fanpilotctl sensors --json` -> aggregates.highest (hottest curated CPU/GPU/SoC sensor),
-  not failsafeHotSet (that includes rail sensors near 60 C at idle and exists for the failsafe).
+- Chip pacing measurements = snapshot `dieMax` plus `max(tvd0, tcmb)` for sustained virtual-die excursions.
+  Legacy `highest` includes all curated non-Other areas and can include held readings; it is not strictly a fresh chip maximum.
+  `hotsetEffective` is the emergency/control policy value, not a physical die measurement.
   Battery temperature = aggregates.battery (hottest battery sensor).
 - Chip: start new work below 80 C, slow down from 85 C, stop at 90 C, resume below 80 C.
 - Battery: slow down from 35 C, stop at 40 C, resume below 36 C.
@@ -50,18 +51,77 @@ every 15 s, so do not rely on one.
 The FanPilot app rewrites `~/Library/Application Support/FanPilot/thermal-snapshot.json` on every control tick
 (about 1 s), atomically (temp file in the same directory, then rename):
 ```json
-{"version": 1, "t": 1795960000.12, "highest": 63.2, "hotset": 66.0, "battery": 31.5,
- "socW": 12.3, "failsafe": false,
- "fans": [{"index": 0, "rpm": 2600, "mode": "manual", "held": true}]}
+{"version": 2, "t": 1795960000.12, "highest": 63.2, "hotset": 66.0,
+ "hotsetEffective": 66.0, "hotsetSensor": "smc:TVD0", "hotsetRawC": 66.0,
+ "hotsetSampledAt": 1795960000.10, "hotsetFallback": false,
+ "dieMax": 63.2, "tvd0": 66.0, "tcmb": 65.2, "rawHotspotMax": 82.5,
+ "tvmr": 88.3, "tvmrLower": 64.5, "battery": 31.5, "socW": 12.3,
+ "failsafe": false, "fans": [{"index": 0, "rpm": 2600, "mode": "manual", "held": true}]}
 ```
-- `t` unix seconds; `highest` the chip temperature the controller uses; `hotset` the failsafe hot set (emergency
-  temperature); `battery` hottest battery sensor; `socW` SoC watts (null when stale); `failsafe` helper failsafe
-  active (last status); fans: `mode` is "auto", "manual", "idle stop" or "unknown", `held` is the helper's
-  guard hold. Any field may be null. The file is not written while the app is not running or control is suspended.
+All v1 fields remain; readers must ignore unknown keys. Unknown/non-finite numbers encode as null.
+- `t`: publication time in unix seconds. `highest`: legacy maximum across valid non-Other sensors,
+  including held values and areas such as battery/storage. `battery`: hottest battery sensor.
+- `dieMax`: unadjusted fresh maximum over CPU/GPU/SoC areas. `tvd0` / `tcmb`: fresh readings of
+  TVD0 / TCMb. `rawHotspotMax`: unadjusted fresh maximum of selected SMC hot keys on the 1/64 C grid
+  (excluding the parked 40 C placeholder). This observation includes families ineligible for the
+  offset. Grid alignment is only a raw-sensor candidate heuristic: filtered values can collide
+  with the grid, so this field alone does not establish the winning channel's semantics.
+- `tvmr`: fresh TVMR; `tvmrLower`: fresh case-distinct TVMr. These remain outside the selected hot set.
+- `hotsetEffective`: alias of legacy `hotset`, the app's effective policy-adjusted emergency value.
+  `hotsetSensor`: winning sensor ID; `hotsetRawC`: its unadjusted reading;
+  `hotsetSampledAt`: when that sensor was actually read (unix seconds, not file publication).
+  `hotsetFallback`: true when the hot set was unavailable and `highest` was used. This is app
+  telemetry, not the daemon's independently sampled/confirmed failsafe temperature.
+- `socW`: SoC watts, null when stale. `failsafe`: helper's last reported active flag.
+  Fans: `mode` is "auto", "manual", "idle stop" or "unknown"; `held` is the helper's guard hold.
+- Fresh measurements must have been read in the current sensor refresh and must not be held or
+  carried. SMC Other channels can otherwise be carried for ten seconds; HID can be carried too.
+  `hotsetSampledAt` preserves the winner's observation time, including fallback/held readings.
+  On Mac16,8, TVD0, TCMb, TVMR and TVMr are pinned every refresh: at most four additional
+  single-key reads, fewer when already curated or watched. No new enumeration/connection is needed.
+  This bounds read count; live I/O latency has not been measured in this sandbox.
+  The file stops updating when the app stops or control is suspended.
 - Reader: use it if `now - t <= reading.snapshot_max_age_s`; otherwise fall back to `fanpilotctl sensors --json`
   and `status --json`. With no valid chip reading, retry every `retry_interval_s` up to `retry_limit_s`; admission
   waits meanwhile (and keeps waiting, with a loud log, after the limit); running work keeps its last pacing
   decision. Always take a fresh reading immediately before admitting new work.
+
+## TVMR evidence and limits
+
+iSMC labels TVMR "Virtual Memory" (with case-distinct TVMr). Its physical input, encoding,
+filtering/dynamics and component limit remain unresolved. It may be memory-related; it is neither
+established as false/stale nor verified as DRAM junction temperature. TMVR is a different key.
+TVMR is outside FanPilot's selected emergency/hot set, which does not establish whether Apple
+firmware uses it. Keep it visible for independent observation rather than applying a die limit.
+
+The sequential 2026-11-29 19:18:33 UTC capture recorded TVMR 107.0911 C, TVMr 68.84 C,
+TCMz 101.765625 C, TVD0 89.9241104 C and TCMb 88.55 C. The replay test embeds those readings;
+the older 81.765625 effective result belongs to a synthetic membership fixture. Neither establishes
+an independent physical thermometer reading or the winning key of the earlier 101.4/104.2 incidents.
+
+## Raw-hotspot policy
+
+`HotSetRules.Policy` enables `Mac16,8-raw-minus20` only on Mac16,8, the only model characterized
+in `docs/FORK.md` and the code comments. Other models now use `unadjusted` (zero offset);
+there is no documented characterization supporting the former broad Apple Silicon shift.
+On Mac16,8, eligible SMC `flt` readings from TCMz and Tp/Te families on the exact 1/64 C grid
+can contribute **raw C + policy offset −20 C**. This is an operational nuisance-trip tradeoff,
+not a calibration, physical temperature, or component safety limit. At an effective trigger of
+100 C the shifted raw branch reaches its threshold at 120 C. Startup logs expose the policy,
+offset and configured effective/raw thresholds; winning shifted log entries show raw plus offset.
+
+TVD*, TCMb, ft* and all other non-characterized families retain full severity even if exactly on
+the grid. A key observed off-grid during this provider/engine session remains unshifted on later
+grid collisions (conservative for TCMz when its maximum changes source). Only fresh usable
+filtered SMC hot-set observations renew the reference. The shift decision lasts ten monotonic
+seconds after the last such reference, then expires; no fresh reference at startup means an
+isolated raw hotspot counts at full value. This avoids an immediate 20 C jump during brief
+reference loss without retaining the shift indefinitely. All providers keep independent state.
+
+Held values, parked Tp/Te `flt` readings of exactly 40 C, and garbage at/above 400 C do not
+contribute. Over-display-range readings below 400 C still drive cooling. The helper continues
+reading hardware independently of the app and takes the hotter of its catalog and prefix readers;
+filtered keys cannot be delayed by the offset. Reinstall fanpilotd to activate helper changes.
 
 ## Method
 1. One heavy job at a time, and CPU-heavy jobs count. A parallel test run (pytest -n, builds with -j 6+)

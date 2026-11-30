@@ -339,7 +339,7 @@ final class HotSetReaderTests: XCTestCase {
     }
 
     func testReadsTheHottestOfTheHotSetOnly() {
-        let reader = SMCHotSetReader(smc: smcWithSensors(), includeHID: false)
+        let reader = SMCHotSetReader(smc: smcWithSensors(), includeHID: false, model: "Mac16,8")
         reader.refresh()
         let reading = reader.read()
         XCTAssertEqual(reading.maxTempC ?? 0, 53, accuracy: 0.001, "charger, battery, palm rest, SSD ... must not count")
@@ -351,7 +351,7 @@ final class HotSetReaderTests: XCTestCase {
     func testOutOfRangeHotReadingsStillCount() {
         let smc = smcWithSensors()
         smc.setFloat("Tp04", 131, attributes: 0x85)
-        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false, model: "Mac16,8")
         reader.refresh()
         XCTAssertEqual(reader.read().maxTempC ?? 0, 131, accuracy: 0.001)
     }
@@ -367,7 +367,7 @@ final class HotSetReaderTests: XCTestCase {
     }
 
     func testRawHotspotsCountTwentyDegreesLower() {
-        let reader = SMCHotSetReader(smc: m4ProLikeSMC(hotspot: 106.828125), includeHID: false)
+        let reader = SMCHotSetReader(smc: m4ProLikeSMC(hotspot: 106.828125), includeHID: false, model: "Mac16,8")
         reader.refresh()
         let reading = reader.read()
         XCTAssertEqual(reading.maxTempC ?? 0, 87.70176, accuracy: 0.001, "TCMz 106.8 raw is 86.8 effective; TVD0 wins")
@@ -376,18 +376,18 @@ final class HotSetReaderTests: XCTestCase {
 
     func testRawHotspotStillTripsWhenGenuinelyHot() {
         let smc = m4ProLikeSMC(hotspot: 90)
-        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false, model: "Mac16,8")
         reader.refresh()
         smc.setFloat("TCMz", 116.5, attributes: 0x85)
         let reading = reader.read()
         XCTAssertEqual(reading.maxTempC ?? 0, 96.5, accuracy: 0.001)
-        XCTAssertEqual(reading.hottest, "TCMz (raw 116.5 C)")
+        XCTAssertEqual(reading.hottest, "TCMz (raw 116.5 C + policy offset -20.0 C; Mac16,8-raw-minus20)")
     }
 
     func testRawnessIsJudgedPerReading() {
         // TCMz is off the grid at discovery (a filtered key led), then a raw hotspot takes over.
         let smc = m4ProLikeSMC(hotspot: 87.18484)
-        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false, model: "Mac16,8")
         reader.refresh()
         smc.setFloat("TCMz", 106.828125, attributes: 0x85)
         XCTAssertEqual(reader.read().maxTempC ?? 0, 87.70176, accuracy: 0.001, "raw now: shifted to 86.8")
@@ -398,12 +398,12 @@ final class HotSetReaderTests: XCTestCase {
     func testParkedSentinelIsNeverShifted() {
         XCTAssertTrue(SMCHotSetReader.isOnRawGrid(40))
         let smc = m4ProLikeSMC(hotspot: 90)
-        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false, model: "Mac16,8")
         reader.refresh()
         smc.setFloat("Tp01", 40, attributes: 0x85)
         smc.setFloat("TVD0", 30.1234, attributes: 0x85)
         smc.setFloat("TCMz", 39.5, attributes: 0x85)          // raw: 19.5 effective
-        XCTAssertEqual(reader.read().maxTempC ?? 0, 40, accuracy: 0.001, "40.0 counts at full weight")
+        XCTAssertEqual(reader.read().maxTempC ?? 0, 30.1234, accuracy: 0.001, "parked Tp/Te do not count")
     }
 
     func testTheFilteredReferenceIsReJudgedOnEveryRead() {
@@ -411,7 +411,7 @@ final class HotSetReaderTests: XCTestCase {
         let smc = InMemorySMC()
         smc.setFloat("Tp01", 60, attributes: 0x85)
         smc.setFloat("TCMz", 99.5, attributes: 0x85)
-        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false, model: "Mac16,8")
         reader.refresh()
         XCTAssertEqual(reader.read().maxTempC ?? 0, 99.5, accuracy: 0.001)
         // ...but once a filtered reading shows up, the raw hotspot counts 20 C lower.
@@ -419,10 +419,60 @@ final class HotSetReaderTests: XCTestCase {
         XCTAssertEqual(reader.read().maxTempC ?? 0, 79.5, accuracy: 0.001)
     }
 
+    func testReferenceLossIsStickyButIsolatedStartupIsUnadjusted() {
+        let smc = InMemorySMC()
+        smc.setFloat("TCMz", 110, attributes: 0x85)
+        var now: TimeInterval = 0
+        let reader = SMCHotSetReader(smc: smc, includeHID: false, model: "Mac16,8", uptime: { now })
+        reader.refresh()
+        XCTAssertEqual(reader.read().maxTempC, 110)
+        smc.setFloat("TVD0", 80.3, attributes: 0x85)
+        reader.refresh()
+        XCTAssertEqual(reader.read().maxTempC, 90)
+        smc.setFloat("TVD0", 0, attributes: 0x85)
+        now = 10
+        XCTAssertEqual(reader.read().maxTempC, 90)
+        now = 10.01
+        XCTAssertEqual(reader.read().maxTempC, 110)
+    }
+
+    func testFilteredGridCollisionsNeverReduceFailsafeSeverity() {
+        for key in ["TVD0", "TCMb"] {
+            let smc = m4ProLikeSMC(hotspot: 90)
+            smc.setFloat(FourCC(key)!, 100, attributes: 0x85)
+            let reader = SMCHotSetReader(smc: smc, includeHID: false, model: "Mac16,8")
+            reader.refresh()
+            XCTAssertEqual(reader.read().maxTempC, 100)
+        }
+        let smc = InMemorySMC()
+        smc.setFloat("Tp01", 40, attributes: 0x85)
+        smc.setFloat("Te01", 40, attributes: 0x85)
+        let parked = SMCHotSetReader(smc: smc, includeHID: false, model: "Mac16,8")
+        parked.refresh()
+        XCTAssertEqual(parked.read().sensorCount, 0)
+        XCTAssertNil(parked.read().maxTempC)
+    }
+
+    func testCatalogFilteredGPUGridCollisionCountsAtFullSeverity() {
+        let smc = InMemorySMC()
+        smc.setFloat("Tp01", 70.3, attributes: 0x85)
+        smc.setFloat("ftG2", 100, attributes: 0x85)
+        let provider = SensorsHotSetProvider(smc: smc, hardware: HardwareInfo(model: "Mac16,8", isAppleSilicon: true),
+                                            hidProvider: { _ in [] })
+        provider.refresh()
+        XCTAssertEqual(provider.read().maxTempC, 100)
+    }
+
+    func testUncharacterizedModelHasNoOffset() {
+        let reader = SMCHotSetReader(smc: m4ProLikeSMC(hotspot: 110), includeHID: false, model: "Mac17,8")
+        reader.refresh()
+        XCTAssertEqual(reader.read().maxTempC, 110)
+    }
+
     func testAllOnGridMacKeepsThePlainTrigger() {
         // smcWithSensors() holds only whole numbers: no filtered reference, so no offset anywhere.
         let smc = smcWithSensors()
-        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false, model: "Mac16,8")
         reader.refresh()
         smc.setFloat("TCMb", 96, attributes: 0x85)
         XCTAssertEqual(reader.read().maxTempC ?? 0, 96, accuracy: 0.001)
@@ -439,7 +489,7 @@ final class HotSetReaderTests: XCTestCase {
 
         let smc = InMemorySMC()
         for key in keys { smc.setFloat(key, 40, attributes: 0x85) }
-        let reader = SMCHotSetReader(smc: smc, includeHID: false)
+        let reader = SMCHotSetReader(smc: smc, includeHID: false, model: "Mac16,8")
         reader.refresh()
         XCTAssertEqual(reader.sensorKeys.count, 12)
     }
@@ -456,7 +506,7 @@ final class HotSetReaderTests: XCTestCase {
     }
 
     func testBlindWhenNothingIsReadable() {
-        let reader = SMCHotSetReader(smc: InMemorySMC(), includeHID: false)
+        let reader = SMCHotSetReader(smc: InMemorySMC(), includeHID: false, model: "Mac16,8")
         reader.refresh()
         let reading = reader.read()
         XCTAssertNil(reading.maxTempC)
@@ -511,11 +561,12 @@ final class HotSetReaderTests: XCTestCase {
     }
 
     func testSensorsBackedProviderShiftsRawHotspotsLikeTheKeyScan() {
-        let smc = smcWithSensors()
-        smc.setFloat("Tg08", 49.37, attributes: 0x85)     // filtered reference
-        let provider = m5Provider(smc)
+        let smc = InMemorySMC()
+        smc.setFloat("Tp01", 49.37, attributes: 0x85)     // filtered catalog reference
+        smc.setFloat("Tp09", 60, attributes: 0x85)
+        let provider = SensorsHotSetProvider(smc: smc, hardware: HardwareInfo(model: "Mac16,8", isAppleSilicon: true), hidProvider: { _ in [] })
         provider.refresh()
-        smc.setFloat("Tp04", 106.5, attributes: 0x85)     // raw hotspot on the 1/64 C grid
+        smc.setFloat("Tp09", 106.5, attributes: 0x85)     // synthetic raw catalog reading
         XCTAssertEqual(provider.read().maxTempC ?? 0, 86.5, accuracy: 0.001)
     }
 }

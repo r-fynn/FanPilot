@@ -58,6 +58,32 @@ public struct SensorSnapshot: Equatable, Sendable {
         return aggregates.value(for: selector)
     }
 
+    /// Attach measurements already polled. Fresh means read in this refresh, not held/carried.
+    public func thermalMeasurements(into base: ThermalSnapshot) -> ThermalSnapshot {
+        var result = base
+        let fresh = readings.filter {
+            !$0.held && $0.sampledAt == timestamp.timeIntervalSince1970
+                && HotSetRules.usableTemperature($0.value) != nil
+        }
+        func key(_ name: String) -> Double? {
+            fresh.first { $0.sensor.source == .smc && $0.sensor.key == name }?.value
+        }
+        result.dieMax = fresh.filter { [.cpu, .gpu, .soc].contains($0.sensor.area) }.map(\.value).max()
+        result.tvd0 = key("TVD0")
+        result.tcmb = key("TCMb")
+        result.tvmr = key("TVMR")
+        result.tvmrLower = key("TVMr")
+        result.rawHotspotMax = fresh.filter {
+            $0.sensor.source == .smc && HotSet.contains($0.sensor) && HotSetRules.isRawHotspot($0.value)
+        }.map(\.value).max()
+        if let id = result.hotsetSensor, let winner = reading(id: id) {
+            result.hotsetRawC = winner.value
+            result.hotsetSampledAt = winner.sampledAt
+        }
+        result.hotsetFallback = aggregates.hotSetMax == nil && result.hotset != nil
+        return result
+    }
+
     /// Mean of the fans' actual speeds, nil if there are no readings (the "Average RPM" slot).
     public var averageFanRPM: Double? {
         fans.isEmpty ? nil : fans.map(\.actualRPM).reduce(0, +) / Double(fans.count)

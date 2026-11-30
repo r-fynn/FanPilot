@@ -100,17 +100,20 @@ public struct SensorReading: Hashable, Codable, Sendable, Identifiable {
     /// display; anything safety-related (the failsafe, blind detection, the emergency bypass) must
     /// treat a held reading as missing, since a stale cool value could hide a hot machine.
     public var held: Bool
+    /// Unix seconds of the hardware observation; nil when unknown.
+    public var sampledAt: Double?
 
     public var id: String { sensor.id }
 
-    public init(sensor: Sensor, value: Double, valid: Bool, held: Bool = false) {
+    public init(sensor: Sensor, value: Double, valid: Bool, held: Bool = false, sampledAt: Double? = nil) {
         self.sensor = sensor
         self.value = value
         self.valid = valid
         self.held = held
+        self.sampledAt = sampledAt
     }
 
-    private enum CodingKeys: String, CodingKey { case sensor, value, valid, held }
+    private enum CodingKeys: String, CodingKey { case sensor, value, valid, held, sampledAt }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -118,7 +121,7 @@ public struct SensorReading: Hashable, Codable, Sendable, Identifiable {
         self.init(sensor: try c.decode(Sensor.self, forKey: .sensor),
                   value: try c.decode(Double.self, forKey: .value),
                   valid: try c.decode(Bool.self, forKey: .valid),
-                  held: c.value(.held, default: false))
+                  held: c.value(.held, default: false), sampledAt: try c.decodeIfPresent(Double.self, forKey: .sampledAt))
     }
 
     /// A live, valid reading that safety logic may rely on.
