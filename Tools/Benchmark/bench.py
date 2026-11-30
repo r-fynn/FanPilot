@@ -70,7 +70,7 @@ def thermal_limits(path=None):
 HELD_MSG = "Set FanPilot to System (or quit the app) before benchmarking"
 
 SAMPLE_FIELDS = ["t", "elapsed", "hotset", "highest", "highestCPU", "averageCPU", "gpu_max", "battery_max",
-                 "TCMb", "TVD0", "fan_rpm_mean", "fan_pct_mean", "fan_rpms", "fan_modes",
+                 "TCMb", "TVD0", "TCMz", "TVMR", "TVMr", "raw_hotspot_max", *["snapshot_" + k for k in ("hotsetSensor", "hotsetRawC", "dieMax", "tvd0", "tcmb", "tvmr", "rawHotspotMax", "hotsetSampledAt")], "fan_rpm_mean", "fan_pct_mean", "fan_rpms", "fan_modes",
                  "soc", "cpu", "gpu", "ane", "dram", "system"]
 REQUEST_FIELDS = ["start", "end", "start_elapsed", "ok", "prompt_n", "prompt_tps", "predicted_n",
                   "predicted_tps", "error"]
@@ -104,8 +104,18 @@ class Ctl:
             log(f"WARNING: 'auto all' error: {e}")
 
 
+SNAPSHOT_FIELDS = ("hotsetSensor", "hotsetRawC", "dieMax", "tvd0", "tcmb", "tvmr", "rawHotspotMax", "hotsetSampledAt")
+
+def raw_hotspot(values):
+    v = [v for k, v in values.items() if isinstance(k, str) and k.startswith(("Tp", "Te", "Tm", "Tg", "TC", "TG", "TVD", "TPD", "TRD", "TUD")) and _num(v) and math.isfinite(v) and (float(v) * 64).is_integer()]
+    return max(v, default=None)
+
+def snapshot_columns(snap):
+    return {"snapshot_" + k: (snap or {}).get(k) for k in SNAPSHOT_FIELDS}
+
+
 def read_temps(ctl):
-    d = ctl.json("sensors", "--json")
+    d = ctl.json("sensors", "--all", "--json")
     agg = d.get("aggregates", {})
     sensors = [s for s in d.get("sensors", []) if s.get("valid") and s.get("celsius") is not None]
 
@@ -115,7 +125,8 @@ def read_temps(ctl):
     bykey = {s.get("key"): s["celsius"] for s in sensors}
     return {"hotset": agg.get("failsafeHotSet"), "highest": agg.get("highest"), "highestCPU": agg.get("highestCPU"),
             "averageCPU": agg.get("averageCPU"), "gpu_max": amax("gpu"), "battery_max": amax("battery"),
-            "TCMb": bykey.get("TCMb"), "TVD0": bykey.get("TVD0")}
+            **{k: bykey.get(k) for k in ("TCMb", "TVD0", "TCMz", "TVMR", "TVMr")},
+            "raw_hotspot_max": raw_hotspot(bykey)}
 
 
 def read_fans(ctl):
@@ -317,6 +328,7 @@ class Sampler(threading.Thread):
                 row.update(read_temps(self.ctl))
             except Exception as e:
                 log(f"sensor read failed: {e}")
+            row.update(snapshot_columns(read_snapshot()))
             try:
                 fans = read_fans(self.ctl)
                 rpms = [f["actualRPM"] for f in fans if _num(f.get("actualRPM"))]
@@ -392,19 +404,20 @@ def col_name(key):
 def parse_sensors_all(d):
     """`fanpilotctl sensors --all --json` -> aggregates, every valid sensor by column name, the catalog and the room proxy."""
     agg = d.get("aggregates", {}) or {}
-    temps, cat, room, area_max = {}, [], None, {}
+    temps, cat, room, area_max, raw = {}, [], None, {}, {}
     for s in d.get("sensors", []):
         if not (s.get("valid") and _num(s.get("celsius"))):
             continue
         key = s.get("key") or s.get("id")
         col = col_name(key)
-        temps[col] = round(s["celsius"], 2)
+        raw[key] = s["celsius"]
+        temps[col] = s["celsius"]
         cat.append((col, key, s.get("id"), s.get("name"), s.get("area")))
         area_max[s.get("area")] = max(area_max.get(s.get("area"), -1e9), s["celsius"])
         if key == ROOM_KEY or s.get("name") == ROOM_NAME:
             room = s["celsius"]
     return {"agg": agg, "temps": temps, "catalog": cat, "room": room,
-            "gpu_max": area_max.get("gpu"), "battery_max": area_max.get("battery")}
+            "gpu_max": area_max.get("gpu"), "battery_max": area_max.get("battery"), "raw_hotspot_max": raw_hotspot(raw)}
 
 
 def read_snapshot(path=None, max_age=5.0, now=None):
@@ -535,9 +548,12 @@ class ObsSampler(Sampler):
         if sens:
             agg = sens["agg"]
             row.update(sens["temps"])
+            row.update({k: sens["temps"].get(col_name(k)) for k in ("TCMz", "TVMR", "TVMr")})
+            row["raw_hotspot_max"] = sens["raw_hotspot_max"]
             row.update(room_c=sens["room"], sens_age_s=round(began - self.sensors.stamp, 1), gpu_max=sens["gpu_max"],
                        highestCPU=agg.get("highestCPU"), averageCPU=agg.get("averageCPU"),
                        TCMb=sens["temps"].get(col_name("TCMb")), TVD0=sens["temps"].get(col_name("TVD0")))
+        row.update(snapshot_columns(snap))
         row["snap"] = int(bool(snap))
         row["hotset"] = (snap or {}).get("hotset") if snap and _num(snap.get("hotset")) else agg.get("failsafeHotSet")
         row["highest"] = (snap or {}).get("highest") if snap and _num(snap.get("highest")) else agg.get("highest")
@@ -1430,7 +1446,7 @@ STR_COLS = {"fan_rpms", "fan_targets", "fan_modes", "fan_owned", "fan_guard", "f
             "error", "status", "kind", "fp_driver", "fp_mode", "fp_failsafe_sensor"}
 BASE_SAMPLE_FIELDS = [
     "t", "elapsed", "scored_s", "arm", "phase", "hotset", "highest", "highestCPU", "averageCPU", "gpu_max", "battery_max",
-    "TCMb", "TVD0", "room_c", "sens_age_s", "snap", "fan_rpm_mean", "fan_pct_mean", "fan_rpms", "fan_targets", "fan_modes",
+    "TCMb", "TVD0", "TCMz", "TVMR", "TVMr", "raw_hotspot_max", *["snapshot_" + k for k in SNAPSHOT_FIELDS], "room_c", "sens_age_s", "snap", "fan_rpm_mean", "fan_pct_mean", "fan_rpms", "fan_targets", "fan_modes",
     "fan_owned", "fan_guard", "fan_pending", "fan_fault", "failsafe", "soc", "cpu", "gpu", "ane", "dram", "system",
     "batt_pct", "batt_charging", "batt_ext", "batt_ma", "batt_mv", "batt_temp_c", "therm_pressure", "disk_read_b",
     "disk_write_b", "swap_used_mb", "fp_driver", "fp_commanded_pct", "fp_power_demand_pct", "fp_batt_demand_pct",
@@ -3060,6 +3076,9 @@ if a[:1] == ["sensors"]:
         {{"key": "Tg01", "id": "b", "name": "GPU 1", "area": "gpu", "celsius": hot-4, "valid": True}},
         {{"key": "TCMb", "id": "e", "name": "x", "area": "other", "celsius": hot+30, "valid": True}},
         {{"key": "TVD0", "id": "f", "name": "y", "area": "other", "celsius": hot+20, "valid": True}},
+        {{"key": "TCMz", "id": "z", "area": "other", "celsius": 81.5, "valid": True}},
+        {{"key": "TVMR", "id": "v", "area": "other", "celsius": 80.25, "valid": True}},
+        {{"key": "TVMr", "id": "w", "area": "other", "celsius": 70.25, "valid": True}},
         {{"key": "TB0T", "id": "c", "name": "Battery", "area": "battery", "celsius": 30.5, "valid": True}},
         {{"key": "Tp9", "id": "g", "name": "Palm", "area": "palmRest", "celsius": 28.0, "valid": True}},
         {{"key": "Ts1P", "id": "h", "name": "Trackpad Actuator", "area": "other", "celsius": 24.0, "valid": True}},
@@ -3388,6 +3407,9 @@ def self_test():
             {"key": "gas gauge battery 0", "id": "hid:x", "name": "Gas Gauge", "area": "battery", "celsius": 27.7, "valid": True},
             {"key": "Tdead", "id": "d", "name": "Dead", "area": "gpu", "celsius": None, "valid": False}]})
         assert ps_["room"] == 24.1 and list(ps_["temps"]) == ["T_Ts1P", "T_gas_gauge_battery_0"] and ps_["battery_max"] == 27.7, ps_
+        assert raw_hotspot({"TCMz": 81.5, "TVD0": 88.01, "TVMR": 110, "Tp01": 80}) == 81.5
+        assert snapshot_columns({"hotsetSensor": "smc:TCMb"})["snapshot_hotsetSensor"] == "smc:TCMb"
+        assert snapshot_columns({})["snapshot_tvmr"] is None
         assert read_snapshot(Path(td) / "none.json") is None
         (Path(td) / "snap.json").write_text(json.dumps({"version": 1, "t": time.time(), "highest": 60.0, "hotset": 61.0}))
         assert read_snapshot(Path(td) / "snap.json")["hotset"] == 61.0
