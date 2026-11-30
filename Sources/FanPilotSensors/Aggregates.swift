@@ -20,6 +20,10 @@ public struct SensorAggregates: Equatable, Sendable {
     public var highestCPU: Double?
     public var highestCPUSensorID: String?
 
+    /// Fresh ordinary chip maximum for job pacing; raw hotspots and non-die Other rails excluded.
+    public var pacingC: Double?
+    public var pacingSensor: String?
+
     /// Hottest reading in the failsafe hot set, or nil if no hot-set sensor produced a usable
     /// number. Readings at or above the validity ceiling count here even though they are N/A for
     /// display: a runaway value must push the fans up, never be ignored (SPEC 2.4 #4).
@@ -52,8 +56,27 @@ public struct SensorAggregates: Equatable, Sendable {
     /// Computes all aggregates from one pass of readings.
     /// - Parameter shiftRawHotspots: explicit opt-in for characterized Mac16,8 `flt` keys.
     ///   Engines select the policy by hardware model; unknown models and Intel stay unadjusted.
-    public static func compute(from readings: [SensorReading], shiftRawHotspots: Bool = false, shiftDecision: Bool? = nil, filteredKeys: Set<String> = []) -> SensorAggregates {
+    public static func compute(from readings: [SensorReading], shiftRawHotspots: Bool = false, shiftDecision: Bool? = nil, filteredKeys: Set<String> = [], sampledAt: TimeInterval? = nil) -> SensorAggregates {
         var result = SensorAggregates()
+
+        let pacing = readings.filter { reading in
+            guard !reading.held, HotSetRules.usableTemperature(reading.value) != nil,
+                  sampledAt == nil || reading.sampledAt == sampledAt else { return false }
+            let sensor = reading.sensor
+            let key = sensor.key
+            // Explicit filtered identities stay ordinary even on a grid collision.
+            guard key != "TVMR", key != "TVMr" else { return false }
+            let explicitRail = sensor.source == .smc && ["TVD0", "TCMb", "TCMz"].contains(key)
+            guard [.cpu, .gpu, .soc].contains(sensor.area) || explicitRail else { return false }
+            if sensor.source == .smc && HotSetRules.isParked(key, reading.value) { return false }
+            if shiftRawHotspots && sensor.source == .smc && HotSetRules.isRawCandidate(key)
+                && !filteredKeys.contains(key) && HotSetRules.isRawHotspot(reading.value) { return false }
+            return true
+        }
+        if let top = pacing.max(by: { $0.value < $1.value }) {
+            result.pacingC = top.value
+            result.pacingSensor = top.sensor.id
+        }
 
         let curated = readings.filter { $0.valid && $0.sensor.area != .other }
         if !curated.isEmpty {

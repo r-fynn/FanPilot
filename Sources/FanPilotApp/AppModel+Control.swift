@@ -377,7 +377,7 @@ extension AppModel {
         thermalSnapshotWriter.write(snapshot.thermalMeasurements(into: ThermalSnapshot(
             t: Date().timeIntervalSince1970, highest: temps.highest, hotset: temps.emergencyTemperature,
             battery: temps.battery, socW: freshPower(now: now)?.socW, failsafe: helper.failsafe.active, fans: fans,
-            hotsetSensor: hotsetSensor)))
+            hotsetSensor: hotsetSensor, pacingC: aggregates.pacingC, pacingSensor: aggregates.pacingSensor)))
     }
 
     /// True once a Target fan has asked for the ceiling (`maxAutoPercent`, or 100 %) continuously for

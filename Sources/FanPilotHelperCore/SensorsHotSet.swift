@@ -16,11 +16,14 @@ public final class SensorsHotSetProvider: HotSetProvider {
 
     private let policy: HotSetRules.Policy
     private var shiftState = HotSetRules.ShiftState()
+    private let smc: SMCClient
+    private var floatKeys: Set<String> = []
     private let engine: SensorEngine
     private var prepared = false
 
     /// - Parameter hidProvider: replaces the live HID read (tests); nil reads the real sensors.
     public init(smc: SMCClient, hardware: HardwareInfo = .current(), hidProvider: SensorEngine.HIDProvider? = nil) {
+        self.smc = smc
         self.policy = .forModel(hardware.model)
         if let hidProvider {
             self.engine = SensorEngine(smc: smc, hardware: hardware, hidProvider: hidProvider)
@@ -37,6 +40,10 @@ public final class SensorsHotSetProvider: HotSetProvider {
                 try engine.prepare()
                 prepared = true
             }
+            floatKeys = Set(engine.sensors.filter { sensor in
+                guard sensor.source == .smc, let key = FourCC(sensor.key) else { return false }
+                return (try? smc.keyInfo(key).type) == .flt
+            }.map(\.key))
             HelperLog.info("sensor stack: \(engine.sensors.count) sensors (catalog \(engine.currentPlan.catalogModel ?? "heuristic"))")
         } catch {
             HelperLog.error("sensor discovery failed: \(error)")
@@ -50,7 +57,8 @@ public final class SensorsHotSetProvider: HotSetProvider {
         // A held reading is the sensor's last value repeated while it has none (a parked core): to
         // the failsafe it is missing. Counting it would let a stale cool value mask a hot machine
         // and keep a blind helper believing it can see.
-        let readings = engine.refresh().readings.filter { Self.failsafeAreas.contains($0.sensor.area) && !$0.held }
+        let snapshot = engine.refresh()
+        let readings = snapshot.readings.filter { Self.failsafeAreas.contains($0.sensor.area) && !$0.held }
         // Same model policy as the prefix reader/app, with an independent monotonic reference hold.
         let ruled = { (reading: SensorReading) in
             self.engine.hardware.isAppleSilicon && reading.sensor.source == .smc
@@ -71,6 +79,17 @@ public final class SensorsHotSetProvider: HotSetProvider {
                     ? " (raw \(reading.value) C + policy offset \(policy.offsetC) C; \(policy.name))" : "")
             }
         }
-        return HotSetReading(maxTempC: best, hottest: bestID, sensorCount: count)
+        var result = HotSetReading(maxTempC: best, hottest: bestID, sensorCount: count)
+        let fresh = snapshot.readings.filter {
+            !$0.held && $0.sampledAt == snapshot.timestamp.timeIntervalSince1970
+                && (Self.failsafeAreas.contains($0.sensor.area)
+                    || ($0.sensor.source == .smc && HotSetRules.isHotSMCKey($0.sensor.key)))
+        }
+        let acquiredAt = ProcessInfo.processInfo.systemUptime
+        result.shadowSamples = fresh.map {
+            ShadowSample(key: $0.sensor.source == .smc ? $0.sensor.key : "hid:" + $0.sensor.key,
+                         value: $0.value, isFloat: floatKeys.contains($0.sensor.key), sampledAt: acquiredAt, conservativeRaw: !shift)
+        }
+        return result
     }
 }

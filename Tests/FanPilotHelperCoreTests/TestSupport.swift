@@ -224,6 +224,7 @@ final class FakeClock: @unchecked Sendable {
 final class StubHotSet: HotSetProvider, @unchecked Sendable {
     private let lock = NSLock()
     private var temp: Double?
+    var shadowSamples: [ShadowSample] = []
     private(set) var refreshCount = 0
     private(set) var readCount = 0
 
@@ -236,7 +237,9 @@ final class StubHotSet: HotSetProvider, @unchecked Sendable {
     func read() -> HotSetReading {
         lock.lock(); defer { lock.unlock() }
         readCount += 1
-        return HotSetReading(maxTempC: temp, hottest: temp == nil ? nil : "stub", sensorCount: temp == nil ? 0 : 1)
+        var result = HotSetReading(maxTempC: temp, hottest: temp == nil ? nil : "stub", sensorCount: temp == nil ? 0 : 1)
+        result.shadowSamples = shadowSamples
+        return result
     }
 
     func refresh() {

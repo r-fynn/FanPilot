@@ -333,6 +333,30 @@ public struct FailsafeStatus: Hashable, Sendable, Codable {
     public static let inactive = FailsafeStatus()
 }
 
+/// Optional Mac16,8 diagnostic telemetry. Times use the helper's monotonic uptime clock.
+public struct ShadowStatus: Hashable, Sendable, Codable {
+    public var active: Bool
+    public var branch: String?
+    public var since: Double?
+    public var rawMax: Double?
+    public var ordinaryMax: Double?
+    public var legacyActive: Bool
+    public init(active: Bool, branch: String?, since: Double?, rawMax: Double?, ordinaryMax: Double?, legacyActive: Bool) {
+        self.active = active; self.branch = branch; self.since = since
+        self.rawMax = rawMax; self.ordinaryMax = ordinaryMax; self.legacyActive = legacyActive
+    }
+    private enum CodingKeys: String, CodingKey { case active, branch, since, rawMax, ordinaryMax, legacyActive }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(active, forKey: .active)
+        try c.encode(branch, forKey: .branch)
+        try c.encode(since, forKey: .since)
+        try c.encode(rawMax, forKey: .rawMax)
+        try c.encode(ordinaryMax, forKey: .ordinaryMax)
+        try c.encode(legacyActive, forKey: .legacyActive)
+    }
+}
+
 /// Payload of a `status` reply.
 public struct StatusReply: Hashable, Sendable {
     public var fans: [FanStatus]
@@ -340,11 +364,13 @@ public struct StatusReply: Hashable, Sendable {
     public var lastError: String?
     /// Value of the SMC `DICT` flag if the key exists (1 = the OS is overriding fans).
     public var dict: Int?
+    public var shadow: ShadowStatus?
 
-    public init(fans: [FanStatus], failsafe: FailsafeStatus = .inactive, lastError: String? = nil, dict: Int? = nil) {
+    public init(fans: [FanStatus], failsafe: FailsafeStatus = .inactive, lastError: String? = nil, dict: Int? = nil, shadow: ShadowStatus? = nil) {
         self.fans = fans
         self.failsafe = failsafe
         self.lastError = lastError
+        self.shadow = shadow
         self.dict = dict
     }
 }
@@ -413,7 +439,7 @@ public struct WireReply: Hashable, Sendable, Codable {
         // hello
         case version, proto, fans, failsafeTempC, leaseMaxS, monitorOnly, monitorReason, build
         // status
-        case failsafe, lastError, dict
+        case failsafe, lastError, dict, shadow
         // set / setAll / auto / heartbeat
         case applied, clamped, results, released, owned
     }
@@ -448,7 +474,8 @@ public struct WireReply: Hashable, Sendable, Codable {
                 fans: try c.decodeIfPresent([FanStatus].self, forKey: .fans) ?? [],
                 failsafe: try c.decodeIfPresent(FailsafeStatus.self, forKey: .failsafe) ?? .inactive,
                 lastError: try c.decodeIfPresent(String.self, forKey: .lastError),
-                dict: try c.decodeIfPresent(Int.self, forKey: .dict)))
+                dict: try c.decodeIfPresent(Int.self, forKey: .dict),
+                shadow: try c.decodeIfPresent(ShadowStatus.self, forKey: .shadow)))
         case .set:
             self.body = .set(SetReply(applied: try c.decode(Double.self, forKey: .applied),
                                       clamped: try c.decodeIfPresent(Bool.self, forKey: .clamped) ?? false))
@@ -487,6 +514,7 @@ public struct WireReply: Hashable, Sendable, Codable {
             try c.encode(s.failsafe, forKey: .failsafe)
             try c.encodeIfPresent(s.lastError, forKey: .lastError)
             try c.encodeIfPresent(s.dict, forKey: .dict)
+            try c.encodeIfPresent(s.shadow, forKey: .shadow)
         case .set(let s):
             try c.encode(s.applied, forKey: .applied)
             try c.encode(s.clamped, forKey: .clamped)

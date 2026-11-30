@@ -8,13 +8,13 @@ final class ThermalSnapshotTests: XCTestCase {
                                        .init(index: 1, rpm: 0, mode: ThermalSnapshot.Fan.modeName(3), held: false)],
                                 hotsetSensor: "smc:TVD0")
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: s.jsonData()) as? [String: Any])
-        XCTAssertEqual(Set(obj.keys), ["version", "t", "highest", "hotset", "hotsetSensor", "battery", "socW", "failsafe", "fans", "dieMax", "tvd0", "tcmb", "rawHotspotMax", "tvmr", "tvmrLower", "hotsetEffective", "hotsetRawC", "hotsetSampledAt", "hotsetFallback"])
+        XCTAssertEqual(Set(obj.keys), ["version", "t", "highest", "hotset", "hotsetSensor", "battery", "socW", "failsafe", "fans", "dieMax", "tvd0", "tcmb", "rawHotspotMax", "tvmr", "tvmrLower", "hotsetEffective", "hotsetRawC", "hotsetSampledAt", "hotsetFallback", "pacingC", "pacingSensor"])
         XCTAssertEqual(obj["version"] as? Int, 2)
         XCTAssertEqual(obj["highest"] as? Double, 63.2)
         XCTAssertEqual(obj["hotsetSensor"] as? String, "smc:TVD0")
         XCTAssertEqual(obj["hotsetEffective"] as? Double, 66)
         XCTAssertEqual(obj["hotsetFallback"] as? Bool, false)
-        for key in ["dieMax", "tvd0", "tcmb", "rawHotspotMax", "tvmr", "tvmrLower", "hotsetRawC", "hotsetSampledAt"] {
+        for key in ["pacingC", "pacingSensor", "dieMax", "tvd0", "tcmb", "rawHotspotMax", "tvmr", "tvmrLower", "hotsetRawC", "hotsetSampledAt"] {
             XCTAssertTrue(obj[key] is NSNull, key)
         }
         XCTAssertTrue(obj["battery"] is NSNull)
@@ -38,6 +38,7 @@ final class ThermalSnapshotTests: XCTestCase {
         s.dieMax = 90; s.tvd0 = 91; s.tcmb = 92; s.rawHotspotMax = 115
         s.tvmr = 107; s.tvmrLower = 68; s.hotsetRawC = 115; s.hotsetSampledAt = 122
         s.hotsetFallback = true
+        s.pacingC = 92; s.pacingSensor = "smc:TCMb"
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: s.jsonData()) as? [String: Any])
         for (key, value) in ["dieMax": 90.0, "tvd0": 91, "tcmb": 92, "rawHotspotMax": 115,
                              "tvmr": 107, "tvmrLower": 68, "hotsetEffective": 95,
@@ -45,9 +46,12 @@ final class ThermalSnapshotTests: XCTestCase {
             XCTAssertEqual(obj[key] as? Double, value, key)
         }
         XCTAssertEqual(obj["hotsetFallback"] as? Bool, true)
+        XCTAssertEqual(obj["pacingC"] as? Double, 92)
+        XCTAssertEqual(obj["pacingSensor"] as? String, "smc:TCMb")
+        s.pacingC = .nan
         s.dieMax = .nan; s.tvmr = .infinity; s.hotsetSampledAt = -.infinity
         let invalid = try XCTUnwrap(JSONSerialization.jsonObject(with: s.jsonData()) as? [String: Any])
-        for key in ["dieMax", "tvmr", "hotsetSampledAt"] { XCTAssertTrue(invalid[key] is NSNull) }
+        for key in ["pacingC", "dieMax", "tvmr", "hotsetSampledAt"] { XCTAssertTrue(invalid[key] is NSNull) }
     }
 
     func testAtomicWriteReplacesFile() throws {

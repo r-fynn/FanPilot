@@ -68,6 +68,8 @@ public struct SensorSnapshot: Equatable, Sendable {
         func key(_ name: String) -> Double? {
             fresh.first { $0.sensor.source == .smc && $0.sensor.key == name }?.value
         }
+        result.pacingC = aggregates.pacingC
+        result.pacingSensor = aggregates.pacingSensor
         result.dieMax = fresh.filter { [.cpu, .gpu, .soc].contains($0.sensor.area) }.map(\.value).max()
         result.tvd0 = key("TVD0")
         result.tcmb = key("TCMb")

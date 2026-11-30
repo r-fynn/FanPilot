@@ -10,7 +10,9 @@ public struct HotSetReading: Equatable, Sendable {
     public var maxTempC: Double?
     /// Name of the hottest sensor (for the log).
     public var hottest: String?
-    /// How many sensors contributed.
+    /// Fresh unadjusted acquisitions for diagnostic shadow evaluation only.
+    public var shadowSamples: [ShadowSample] = []
+    /// How many sensors contributed to the legacy maximum.
     public var sensorCount: Int
 
     public init(maxTempC: Double?, hottest: String? = nil, sensorCount: Int = 0) {
@@ -116,6 +118,8 @@ public final class SMCHotSetReader: HotSetProvider {
         var best: Double?
         var bestName: String?
         var count = 0
+        var shadowSamples: [ShadowSample] = []
+        let acquiredAt = uptime()
 
         func consider(_ value: Double, _ name: String) {
             guard let temp = Self.usableTemperature(value) else { return }
@@ -138,6 +142,7 @@ public final class SMCHotSetReader: HotSetProvider {
         let reference = shiftState.update(samples: samples.filter { $0.value.info.type == .flt }
             .map { ($0.key.string, $0.number) }, now: uptime())
         let shiftsRawReadings = policy.offsetC != 0 && reference
+        shadowSamples = samples.map { ShadowSample(key: $0.key.string, value: $0.number, isFloat: $0.value.info.type == .flt, sampledAt: acquiredAt, conservativeRaw: !shiftsRawReadings) }
         for (key, value, number) in samples {
             if shiftsRawReadings, Self.isRawReading(value, number), HotSetRules.isRawCandidate(key.string),
                !shiftState.filteredKeys.contains(key.string) {
@@ -150,9 +155,12 @@ public final class SMCHotSetReader: HotSetProvider {
             for entry in HIDThermal.readTemperatures()
             where entry.hasValue && entry.product.hasPrefix(Self.hidDiePrefix) {
                 consider(entry.value, entry.product)
+                shadowSamples.append(ShadowSample(key: "hid:" + entry.product, value: entry.value, isFloat: false, sampledAt: acquiredAt))
             }
         }
-        return HotSetReading(maxTempC: best, hottest: bestName, sensorCount: count)
+        var result = HotSetReading(maxTempC: best, hottest: bestName, sensorCount: count)
+        result.shadowSamples = shadowSamples
+        return result
     }
 }
 
@@ -170,6 +178,7 @@ public final class CompositeHotSetProvider: HotSetProvider {
         var best = HotSetReading.blind
         for provider in providers {
             let reading = provider.read()
+            best.shadowSamples += reading.shadowSamples
             best.sensorCount += reading.sensorCount
             if let temp = reading.maxTempC, temp > (best.maxTempC ?? -.infinity) {
                 best.maxTempC = temp

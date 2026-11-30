@@ -94,6 +94,7 @@ public final class HelperEngine {
 
     private var holds: [Int: Hold] = [:]
     private var connections: [Int: ConnectionState] = [:]
+    private var shadow: ShadowFailsafe?
     private var failsafe: FailsafeMonitor
     private var lastHotReading: HotSetReading?
     private var lastHotSampleAt: TimeInterval?
@@ -140,6 +141,7 @@ public final class HelperEngine {
     /// Discovers fans and sensors, then returns every fan to auto: whatever a previous run (or a
     /// crash) left behind is undone before the first client can connect (docs/SPEC.md 4.5 #4).
     public func start() {
+        if modelIdentifier == "Mac16,8" { shadow = ShadowFailsafe(triggerC: failsafe.triggerC) }
         topology = FanTopology.discover(smc: smc, model: modelIdentifier)
         writer.updateTopology(topology)
         // Release FIRST. Everything after this (sensor enumeration walks thousands of SMC keys and
@@ -185,6 +187,7 @@ public final class HelperEngine {
         for fan in Array(holds.keys) where !parked.contains(fan) { holds[fan] = nil }
         for fan in writer.ownedFans where !parked.contains(fan) { writer.release(fan: fan, reason: "system sleep") }
         writer.resetFtstIfDue(now: now, force: true)   // not while a fan is parked (it needs the unlock)
+        resetShadow()
         failsafe.reset()
         writer.emergency = false
         guardCoolSince = nil
@@ -198,6 +201,7 @@ public final class HelperEngine {
     /// mode write (the SMC is unreliable right after wake: no manual-mode write now).
     public func systemDidWake() {
         HelperLog.info("system did wake")
+        resetShadow()
         failsafe.reset()
         writer.emergency = false
         lastHotReading = nil
@@ -583,7 +587,7 @@ public final class HelperEngine {
         }
         var dict: Int?
         if topology.hasDICT, let flag = FanKeyReader.dictFlag(smc: smc) { dict = flag ? 1 : 0 }
-        return StatusReply(fans: fans, failsafe: statusWithSensor(), lastError: lastError, dict: dict)
+        return StatusReply(fans: fans, failsafe: statusWithSensor(), lastError: lastError, dict: dict, shadow: shadow?.status(legacyActive: failsafe.isActive))
     }
 
     // MARK: - Maintenance tick
@@ -694,12 +698,55 @@ public final class HelperEngine {
         return short.isEmpty ? nil : short
     }
 
+    private func resetShadow() {
+        if failsafe.isActive, let reading = lastHotReading {
+            logShadow(rule: "legacy", event: "exit-reset", reading: reading)
+        }
+        if shadow?.active == true, let reading = lastHotReading {
+            logShadow(rule: "shadow", event: "exit-reset", reading: reading)
+        }
+        if modelIdentifier == "Mac16,8" { shadow = ShadowFailsafe(triggerC: failsafe.triggerC) }
+    }
+
+    /// Stable machine-readable payload in the existing INFO log; no new log file or fan reads.
+    private func logShadow(rule: String, event: String, reading: HotSetReading) {
+        guard let shadow else { return }
+        let legacyKey = Self.shortSensorName(reading.hottest)?.replacingOccurrences(of: "smc:", with: "")
+        let legacySample = reading.shadowSamples.filter { $0.key == legacyKey }.max { $0.value < $1.value }
+        let winner = rule == "legacy" ? legacySample : shadow.winner
+        let key = rule == "legacy" ? (legacyKey ?? tripSensor) : winner?.key
+        let fields: [String: Any] = [
+            "rule": rule, "event": event,
+            "branch": rule == "legacy" ? (shadow.raw?.key == legacyKey ? "raw-immediate" : "ordinary") : (shadow.branch ?? "ordinary"),
+            "key": key ?? NSNull(), "value": winner?.value as Any? ?? NSNull(),
+            "ordinaryMax": shadow.ordinary?.value as Any? ?? NSNull(), "ordinaryKey": shadow.ordinary?.key as Any? ?? NSNull(),
+            "rawMax": shadow.raw?.value as Any? ?? NSNull(), "rawKey": shadow.raw?.key as Any? ?? NSNull(),
+            "ordinarySampledAt": shadow.ordinary?.sampledAt as Any? ?? NSNull(),
+            "rawSampledAt": shadow.raw?.sampledAt as Any? ?? NSNull(), "dwell": shadow.dwell,
+            "referenceAge": shadow.referenceAge as Any? ?? NSNull(),
+            "sampledAt": winner?.sampledAt as Any? ?? NSNull(),
+            "legacyActive": rule == "legacy" && event == "exit-reset" ? false : failsafe.isActive,
+            "active": rule == "shadow" && event.hasPrefix("exit") ? false : shadow.active,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+           let line = String(data: data, encoding: .utf8) { HelperLog.info("SHADOW " + line) }
+    }
+
     private func sampleHotSet(now: TimeInterval) {
         let reading = hotSet.read()
         lastHotReading = reading
         lastHotSampleAt = now
+        let legacyWasActive = failsafe.isHot
         let transition = failsafe.update(now: now, hotMax: reading.maxTempC,
                                          controlling: !holds.isEmpty || !writer.pendingReleases.isEmpty)
+        if shadow != nil {
+            let event = shadow?.update(now: clock(), samples: reading.shadowSamples,
+                                       controlling: !holds.isEmpty || !writer.pendingReleases.isEmpty)
+            if let event { logShadow(rule: "shadow", event: event, reading: reading) }
+            if legacyWasActive != failsafe.isHot {
+                logShadow(rule: "legacy", event: failsafe.isHot ? "entry" : (failsafe.isBlind ? "exit-blind" : "exit"), reading: reading)
+            }
+        }
         writer.emergency = failsafe.isHot
         if !failsafe.isHot { failsafeIdleStopped.removeAll() }
         guard let transition else { return }

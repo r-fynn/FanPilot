@@ -115,7 +115,8 @@ enum ReadCommands {
         func v(_ x: Double?) -> Any { x ?? NSNull() }
         return ["computerAverage": v(a.computerAverage), "highest": v(a.highest), "averageCPU": v(a.averageCPU),
                 "highestCPU": v(a.highestCPU), "failsafeHotSet": v(failsafe.maxTempC),
-                "failsafeHotSetSensor": failsafe.hottest ?? NSNull()]
+                "failsafeHotSetSensor": failsafe.hottest ?? NSNull(),
+                "pacingC": v(a.pacingC), "pacingSensor": a.pacingSensor ?? NSNull()]
     }
 
     /// The temperature the helper's failsafe would see right now: the same two providers it uses.

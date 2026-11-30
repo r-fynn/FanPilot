@@ -34,6 +34,9 @@ public struct ThermalSnapshot: Equatable, Sendable {
     public var hotset: Double?
     /// Id of the sensor behind `hotset` (`smc:TVD0`), nil if unknown.
     public var hotsetSensor: String?
+    /// Fresh ordinary CPU/GPU/SoC and explicit chip rails, with raw hotspots excluded.
+    public var pacingC: Double?
+    public var pacingSensor: String?
     public var dieMax: Double?
     public var tvd0: Double?
     public var tcmb: Double?
@@ -50,11 +53,14 @@ public struct ThermalSnapshot: Equatable, Sendable {
     public var fans: [Fan]
 
     public init(t: Double, highest: Double?, hotset: Double?, battery: Double?, socW: Double?,
-                failsafe: Bool, fans: [Fan], hotsetSensor: String? = nil) {
+                failsafe: Bool, fans: [Fan], hotsetSensor: String? = nil,
+                pacingC: Double? = nil, pacingSensor: String? = nil) {
         self.t = t
         self.highest = highest
         self.hotset = hotset
         self.hotsetSensor = hotsetSensor
+        self.pacingC = pacingC
+        self.pacingSensor = pacingSensor
         self.battery = battery
         self.socW = socW
         self.failsafe = failsafe
@@ -75,6 +81,7 @@ public struct ThermalSnapshot: Equatable, Sendable {
         }
         let object: [String: Any] = [
             "version": 2,
+            "pacingC": num(pacingC), "pacingSensor": pacingSensor ?? NSNull(),
             "dieMax": num(dieMax), "tvd0": num(tvd0), "tcmb": num(tcmb),
             "rawHotspotMax": num(rawHotspotMax), "tvmr": num(tvmr), "tvmrLower": num(tvmrLower),
             "hotsetEffective": num(hotsetEffective), "hotsetRawC": num(hotsetRawC),
