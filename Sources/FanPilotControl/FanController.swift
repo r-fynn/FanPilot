@@ -245,6 +245,13 @@ public struct FanController: Sendable {
         }
     }
 
+    /// The helper refused to take over `fan` because macOS stopped it at idle: the fan is not ours,
+    /// so stop following it. The next `update` then gates it as idle-stopped instead of commanding it.
+    public mutating func releaseFollower(fan: Int) {
+        fanStates[fan]?.follower.reset()
+        fanStates[fan]?.forceResend = true
+    }
+
     // MARK: Update
 
     public mutating func update(policy: Policy, fans fanInputs: [FanInput], temps: TemperatureInputs,

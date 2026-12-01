@@ -100,6 +100,7 @@ extension AppModel {
         // fan's mode leaves 3 (see `fanModesChanged`).
         if fan != nil, Self.isIdleStopRefusal(code: code, message: message) {
             claimedFans.remove(fan!)
+            controller.releaseFollower(fan: fan!)
             scheduleRetry(fan: fan!)
             return
         }

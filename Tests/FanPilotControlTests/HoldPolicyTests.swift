@@ -279,6 +279,19 @@ final class HoldPolicyTests: XCTestCase {
         XCTAssertEqual(out.driver(forFan: 0), .hold)
     }
 
+    /// The helper refused the followed fan because macOS stopped it at idle: the app releases the
+    /// follower, and the gate then shows the wait instead of a command that never applied.
+    func testAReleasedFollowerFallsBackToTheIdleStopGate() {
+        var h = harness(curvePolicy())
+        for t in 0..<10 { h.step(to: Double(t), temp: 30) }
+        for i in h.fans.indices { h.fans[i].idleStopped = true }
+        h.controller.releaseFollower(fan: 0)
+        let out = h.step(to: 10, temp: 30)
+        XCTAssertEqual(out.directive(forFan: 0)?.command, .auto)
+        XCTAssertEqual(out.driver(forFan: 0), .idleStopped)
+        XCTAssertEqual(out.directive(forFan: 1)?.command, .rpm(1350))
+    }
+
     func testTheGateAlsoHoldsInAnEmergency() {
         var h = harness(curvePolicy())
         for i in h.fans.indices { h.fans[i].idleStopped = true }
