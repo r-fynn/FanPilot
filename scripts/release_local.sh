@@ -5,7 +5,9 @@
 #
 # 1. Tools/TestRunner/run.sh (only the known environmental failures are tolerated)
 # 2. scripts/build_app.sh
-# 3. /Applications/FanPilot.app -> /Applications/FanPilot.previous.app (older backup replaced)
+# 3. zip /Applications/FanPilot.app to build/FanPilot.previous.zip (older backup replaced). A zip is not
+#    an app bundle, so it stays out of Launchpad, Spotlight and the Storage app list. Roll back with:
+#      ditto -x -k build/FanPilot.previous.zip /Applications
 # 4. quit the running app, install the new one with ditto, relaunch it
 # 5. tell you whether the root helper must be reinstalled (never runs sudo itself)
 # 6. tag the commit local-YYYYMMDD-HHMM
@@ -18,7 +20,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_ID="com.fanpilot.app"
 INSTALLED="/Applications/FanPilot.app"
-BACKUP="/Applications/FanPilot.previous.app"
+BACKUP="$ROOT/build/FanPilot.previous.zip"
 BUILT="$ROOT/build/FanPilot.app"
 HELPER="/Library/PrivilegedHelperTools/com.fanpilot.helper"
 # Everything compiled into fanpilotd (same list as HELPER_PATHS in build_app.sh). BuildStamp.swift is
@@ -97,8 +99,11 @@ if [ "$DRY" = 0 ]; then [ -d "$BUILT" ] || die "$BUILT was not produced"; fi
 
 step "Backing up the installed app"
 if [ -d "$INSTALLED" ]; then
-    run rm -rf "$BACKUP"
-    run ditto "$INSTALLED" "$BACKUP"
+    run mkdir -p "$(dirname "$BACKUP")"
+    run rm -f "$BACKUP"
+    run ditto -c -k --keepParent "$INSTALLED" "$BACKUP"
+    # Older releases kept the backup as an app bundle in /Applications.
+    run rm -rf /Applications/FanPilot.previous.app
 else
     echo "    nothing installed at $INSTALLED"
 fi

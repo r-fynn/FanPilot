@@ -54,7 +54,7 @@ When the helper refuses a takeover because macOS stopped the fan at idle (mode 3
 scripts/release_local.sh [--no-tests] [--dry-run]
 ```
 
-Runs the tests, builds the app, keeps the installed app as `/Applications/FanPilot.previous.app`, installs and relaunches the new one and tags `local-YYYYMMDD-HHMM`. If helper sources changed since the installed helper, it prints `sudo scripts/install_helper.sh` for you to run; it never uses sudo.
+Runs the tests, builds the app, zips the installed app to `build/FanPilot.previous.zip` (roll back with `ditto -x -k build/FanPilot.previous.zip /Applications`), installs and relaunches the new one and tags `local-YYYYMMDD-HHMM`. If helper sources changed since the installed helper, it prints `sudo scripts/install_helper.sh` for you to run; it never uses sudo.
 
 ## Syncing with upstream
 
